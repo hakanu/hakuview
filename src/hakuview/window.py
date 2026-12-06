@@ -1379,7 +1379,7 @@ class HakuViewWindow(QMainWindow):
             self,
             "Insert Image Overlay",
             start_dir,
-            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tiff *.avif *.heic *.ico *.svg);;All Files (*)",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tiff *.avif *.heic *.heif *.hif *.ico *.svg);;All Files (*)",
         )
         if not file_path:
             return False
@@ -1915,7 +1915,7 @@ class HakuViewWindow(QMainWindow):
         doc = self.document
         jpegs = (".jpg", ".jpeg")
         self._ignore_watch_until = time.monotonic() + 1.5  # our own write isn't an external change
-        if doc.target_save_quality > 0 and dest.suffix.lower() in (".jpg", ".jpeg", ".webp"):
+        if doc.target_save_quality > 0 and dest.suffix.lower() in (".jpg", ".jpeg", ".webp", ".heic", ".heif", ".hif"):
             written = save_encoded_qimage_atomic(
                 doc.current, dest, source_path=doc.path, quality=doc.target_save_quality
             )
@@ -1947,7 +1947,7 @@ class HakuViewWindow(QMainWindow):
             self,
             title,
             default_path,
-            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tiff)",
+            "Images (*.png *.jpg *.jpeg *.webp *.heic *.heif *.bmp *.tiff)",
         )
         if not out_path:
             return False

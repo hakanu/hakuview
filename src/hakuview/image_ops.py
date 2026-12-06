@@ -29,8 +29,11 @@ ImageOps: Any = None
 JpegImagePlugin: Any = None
 
 
+_HEIF_EXTENSIONS = frozenset({".heic", ".heif", ".hif"})
+
+
 def _ensure_pil() -> None:
-    """Lazy-import Pillow (and optional pillow-heif) on first use so photo launches skip ~35ms of boot cost."""
+    """Lazy-import Pillow and register pillow-heif on first use so photo launches skip ~35ms of boot cost."""
     global _PIL_LOADED, Image, ImageFilter, ImageOps, JpegImagePlugin
     if _PIL_LOADED:
         return
@@ -64,11 +67,11 @@ def describe_load_failure(path: Path | str) -> str:
     if size == 0:
         return "The file is empty (0 bytes)."
     ext = p.suffix.lower()
-    if ext in (".heic", ".heif"):
+    if ext in _HEIF_EXTENSIONS:
         if importlib.util.find_spec("pillow_heif") is None:
             return (
-                "HEIC images need the optional 'pillow-heif' package.\n"
-                "Install it with:  uv tool install --force --with pillow-heif git+https://github.com/hakanu/hakuview.git"
+                "HEIC/HEIF images need the 'pillow-heif' package.\n"
+                "Reinstall HakuView or run:  pip install pillow-heif"
             )
     _ensure_pil()
     try:
@@ -588,9 +591,15 @@ def save_qimage_atomic(image: QImage, target_path: Path | str, quality: int = 95
                 0,
                 1,
             )
-            if suffix.lower() in (".jpg", ".jpeg", ".bmp"):
+            ext_lower = suffix.lower()
+            if ext_lower in (".jpg", ".jpeg", ".bmp"):
                 pil_img = pil_img.convert("RGB")
-            pil_img.save(str(tmp_path), quality=quality)
+            elif ext_lower in _HEIF_EXTENSIONS and not image.hasAlphaChannel():
+                pil_img = pil_img.convert("RGB")
+            save_kwargs: dict[str, Any] = {"quality": quality}
+            if ext_lower in _HEIF_EXTENSIONS:
+                save_kwargs["format"] = "HEIF"
+            pil_img.save(str(tmp_path), **save_kwargs)
 
         # Preserve original file permissions if overwriting
         if dest.exists():
@@ -914,6 +923,14 @@ def encode_qimage_bytes(
         buf = io.BytesIO()
         q = max(1, min(100, int(quality))) if quality > 0 else 90
         out_img.save(buf, format="WEBP", quality=q, method=4)
+        return buf.getvalue()
+
+    if suffix in _HEIF_EXTENSIONS:
+        pil_img = _qimage_to_pil(image)
+        out_img = pil_img if image.hasAlphaChannel() else pil_img.convert("RGB")
+        buf = io.BytesIO()
+        q = max(1, min(100, int(quality))) if quality > 0 else 90
+        out_img.save(buf, format="HEIF", quality=q)
         return buf.getvalue()
 
     qbuf = QBuffer()

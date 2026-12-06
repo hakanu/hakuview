@@ -40,6 +40,7 @@ SOFTWARE.
 Third-Party Open-Source Components & Licenses:
 • Qt6 / PySide6: GNU Lesser General Public License v3 (LGPLv3)
 • Pillow (PIL): Historical Permission Notice and Disclaimer (HPND / MIT-equivalent)
+• pillow-heif / libheif: BSD-3-Clause / LGPLv3 (HEIC/HEIF decoding & encoding)
 • FFmpeg (via Qt Multimedia): LGPL v2.1+ / GPL
 """
 

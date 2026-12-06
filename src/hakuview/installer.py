@@ -28,6 +28,7 @@ MIME_TYPES = [
     "image/svg+xml",
     "image/avif",
     "image/heic",
+    "image/heif",
     "video/mp4",
     "video/x-matroska",
     "video/webm",

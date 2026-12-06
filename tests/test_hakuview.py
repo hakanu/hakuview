@@ -3052,6 +3052,90 @@ def test_video_storyboard_sheet_and_speed_ramp_export(tmp_path: Path) -> None:
     assert spd_done == [spd_dest] and spd_dest.exists() and spd_dest.stat().st_size > 500
 
 
+def test_heic_heif_hif_viewing_saving_and_exif(qtbot, tmp_path: Path) -> None:
+    """HEIC, HEIF, and HIF images load, inspect EXIF, encode, save, and open in HakuViewWindow."""
+    from PIL import Image as PilImage
+
+    from hakuview.folder_scanner import FolderNavigator, is_image_file
+    from hakuview.image_ops import (
+        _ensure_pil,
+        encode_qimage_bytes,
+        load_qimage_fast,
+        save_encoded_qimage_atomic,
+        save_qimage_atomic,
+    )
+    from hakuview.info_dialog import extract_media_info
+    from hakuview.window import HakuViewWindow
+
+    _ensure_pil()
+
+    # 1. Extension recognition
+    for ext in (".heic", ".heif", ".hif", ".HEIC"):
+        assert is_image_file(tmp_path / f"photo{ext}")
+
+    # 2. Create a HEIC with EXIF Make/Model + EXIF Orientation 6 (90° CW)
+    src_heic = tmp_path / "iphone_photo.heic"
+    pil_im = PilImage.new("RGB", (60, 40), (30, 144, 255))
+    exif = pil_im.getexif()
+    exif[0x010F] = "Apple"  # Make
+    exif[0x0110] = "iPhone 16 Pro"  # Model
+    exif[0x0112] = 6  # Orientation: Rotate 90 CW -> displayed as 40x60
+    pil_im.save(str(src_heic), format="HEIF", exif=exif.tobytes(), quality=90)
+
+    # Also create .heif and .hif siblings
+    src_heif = tmp_path / "camera.heif"
+    src_hif = tmp_path / "canon.hif"
+    PilImage.new("RGB", (32, 24), (200, 80, 40)).save(str(src_heif), format="HEIF", quality=85)
+    PilImage.new("RGB", (48, 32), (40, 180, 90)).save(str(src_hif), format="HEIF", quality=85)
+
+    # 3. FolderNavigator discovers all three
+    nav = FolderNavigator()
+    selected = nav.load_target(src_heic)
+    assert selected == src_heic.resolve()
+    assert {p.name for p in nav.files} == {"iphone_photo.heic", "camera.heif", "canon.hif"}
+
+    # 4. Fast loading decodes all three and respects EXIF orientation
+    q_heic = load_qimage_fast(src_heic)
+    assert q_heic is not None and not q_heic.isNull()
+    assert (q_heic.width(), q_heic.height()) == (40, 60)
+
+    q_heif = load_qimage_fast(src_heif)
+    assert q_heif is not None and (q_heif.width(), q_heif.height()) == (32, 24)
+
+    q_hif = load_qimage_fast(src_hif)
+    assert q_hif is not None and (q_hif.width(), q_hif.height()) == (48, 32)
+
+    # 5. Media Inspector extracts HEIF metadata + EXIF
+    meta = extract_media_info(src_heic)
+    assert meta["format_name"] == "HEIF"
+    assert meta["exif"].get("Make") == "Apple"
+    assert meta["exif"].get("Model") == "iPhone 16 Pro"
+
+    # 6. Encoding & atomic save round-trip for .heic
+    raw_bytes = encode_qimage_bytes(q_heic, ext=".heic", quality=80)
+    assert len(raw_bytes) > 100
+
+    out_atomic = tmp_path / "saved_atomic.heic"
+    save_qimage_atomic(q_heic, out_atomic, quality=85)
+    reloaded = load_qimage_fast(out_atomic)
+    assert reloaded is not None and (reloaded.width(), reloaded.height()) == (40, 60)
+
+    out_encoded = tmp_path / "saved_encoded.heif"
+    written = save_encoded_qimage_atomic(q_heic, out_encoded, quality=75)
+    assert written > 100
+    reloaded2 = load_qimage_fast(out_encoded)
+    assert reloaded2 is not None and (reloaded2.width(), reloaded2.height()) == (40, 60)
+
+    # 7. Opening in HakuViewWindow displays the HEIC image cleanly
+    win = HakuViewWindow(initial_path=src_heic)
+    qtbot.addWidget(win)
+    assert win.document is not None
+    assert not win.current_is_video
+    assert (win.document.current.width(), win.document.current.height()) == (40, 60)
+    win.close()
+
+
+
 
 
 

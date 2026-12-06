@@ -10,7 +10,7 @@ from typing import List, Optional
 
 IMAGE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
-    ".tiff", ".tif", ".ico", ".svg", ".avif", ".heic",
+    ".tiff", ".tif", ".ico", ".svg", ".avif", ".heic", ".heif", ".hif",
     ".pbm", ".pgm", ".ppm", ".xbm", ".xpm", ".jfif",
 })
 

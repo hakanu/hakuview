@@ -412,8 +412,9 @@ class ImageResizeDialog(QDialog):
                     ext = ".jpg"
 
         tw, th = self.target_width, self.target_height
-        # 1. Try keeping the current dimensions (tw, th) and tuning JPEG/WebP quality (45..95)
-        if ext in (".jpg", ".jpeg", ".webp"):
+        lossy_exts = (".jpg", ".jpeg", ".webp", ".heic", ".heif", ".hif")
+        # 1. Try keeping the current dimensions (tw, th) and tuning JPEG/WebP/HEIC quality (45..95)
+        if ext in lossy_exts:
             min_q_bytes = self._measure_encoded_bytes(tw, th, ext=ext, quality=45)
             if min_q_bytes <= target_bytes:
                 lo, hi, best_q = 45, 95, 45
@@ -430,7 +431,7 @@ class ImageResizeDialog(QDialog):
                 return self._estimated_bytes
 
         # 2. Current dimensions even at Q45 are still > target_bytes -> binary-search scale percentage at Q80
-        work_q = 80 if ext in (".jpg", ".jpeg", ".webp") else -1
+        work_q = 80 if ext in lossy_exts else -1
         cur_pct = max(5, min(200, int(round(tw * 100.0 / self._orig_w))))
         lo_pct, hi_pct, best_pct = 5, cur_pct, 5
         while lo_pct <= hi_pct:
@@ -456,7 +457,7 @@ class ImageResizeDialog(QDialog):
         self.set_percentage(best_pct)
 
         # 3. If even at 5% scale it's still above target_bytes, lower quality further (10..80)
-        if self._estimated_bytes > target_bytes and ext in (".jpg", ".jpeg", ".webp"):
+        if self._estimated_bytes > target_bytes and ext in lossy_exts:
             fw, fh = self.target_width, self.target_height
             lo_q, hi_q, final_q = 10, 79, 10
             while lo_q <= hi_q:

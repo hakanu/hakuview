@@ -30,6 +30,8 @@ def main() -> int:
         str(icon),
         "--paths",
         str(root / "src"),
+        "--collect-all",
+        "pillow_heif",
         str(entry),
     ]
     print("Running:", " ".join(cmd))

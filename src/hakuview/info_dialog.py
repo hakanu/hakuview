@@ -185,7 +185,10 @@ def extract_media_info(path: Path) -> Dict[str, Any]:
             info["video_codec"] = "Video Stream"
 
     else:
-        # Image file metadata via Pillow
+        # Image file metadata via Pillow (register pillow-heif opener for HEIC/HEIF/HIF)
+        from .image_ops import _ensure_pil
+
+        _ensure_pil()
         try:
             with Image.open(path) as im:
                 w, h = im.size

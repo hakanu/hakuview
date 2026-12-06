@@ -189,7 +189,7 @@ Why use **HakuView** instead of traditional viewers (**IrfanView**, **XnView MP*
 
 ## 📦 Supported Formats
 
-- **Images**: JPEG, PNG, WebP (static & animated), GIF, BMP, TIFF, SVG, ICO, AVIF, HEIC (HEIC needs the optional `pillow-heif`: `uv tool install --force --with pillow-heif git+https://github.com/hakanu/hakuview.git`)
+- **Images**: JPEG, PNG, WebP (static & animated), GIF, BMP, TIFF, SVG, ICO, AVIF, HEIC / HEIF / HIF (built-in out of the box via `pillow-heif`)
 - **Videos**: MP4, MKV, WebM, AVI, MOV, M4V, WMV, FLV, MPG, TS
 
 ---
