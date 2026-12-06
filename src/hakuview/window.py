@@ -267,6 +267,7 @@ class HakuViewWindow(QMainWindow):
             vv.videoCropCompleted.connect(self._on_video_cropped)
             vv.storyboardCompleted.connect(self._on_video_storyboard_done)
             vv.speedExportCompleted.connect(self._on_video_speed_done)
+            vv.videoConvertCompleted.connect(self._on_video_converted)
             vv.colorExportCompleted.connect(self._on_color_export_done)
             vv.colorExportFailed.connect(self._on_color_export_failed)
             vv.jobStarted.connect(self._on_bg_job_started)
@@ -338,6 +339,27 @@ class HakuViewWindow(QMainWindow):
         top_layout.addWidget(self.toolbar, stretch=1)
         self.setMenuWidget(self.top_bar)
 
+        # File ▾ : top-left File menu with Open, New Window, Save, Save As / Convert Format (image & video), Rename, Trash, Info, Exit.
+        self.file_menu = QMenu(self)
+        self.act_file_open = self.file_menu.addAction("📂  Open File...   (O / Ctrl+O)", self.open_file_dialog)
+        self.act_file_new = self.file_menu.addAction("📄  New Empty Window   (Ctrl+N)", self.new_empty_window)
+        self.file_menu.addSeparator()
+        self.act_file_save = self.file_menu.addAction("💾  Save   (Ctrl+S)", self.save_current)
+        self.act_file_save_as = self.file_menu.addAction(
+            "💾  Save As / Convert Format...   (Ctrl+Shift+S)", self.save_as_dialog
+        )
+        self.act_file_export_pdf = self.file_menu.addAction(
+            "📄  Export to PDF / Passport ID Sheet...   (Ctrl+P)", self.open_pdf_export_dialog
+        )
+        self.file_menu.addSeparator()
+        self.act_file_rename = self.file_menu.addAction("✏️  Rename...   (F2)", self.rename_current_file)
+        self.act_file_trash = self.file_menu.addAction("🗑  Move to Trash   (Shift+Del)", self.move_current_to_trash)
+        self.act_file_info = self.file_menu.addAction("ℹ  Media Info   (I)", self.show_media_info_dialog)
+        self.file_menu.addSeparator()
+        self.act_file_exit = self.file_menu.addAction("❌  Exit   (Q / Esc)", self.close)
+        self.btn_file = self._add_tb_dropdown(
+            "File", "File menu: Open, Save, Save As / Convert image or video format", self.file_menu, "fileMenuButton"
+        )
         self.btn_open = self._add_tb_button("Open", self.open_file_dialog, "Open an image or video file", "O")
         self.btn_prev = self._add_tb_button("◀ Prev", self.prev_item, "Previous file in folder", "←")
         self.btn_next = self._add_tb_button("Next ▶", self.next_item, "Next file in folder", "→")
@@ -527,6 +549,7 @@ class HakuViewWindow(QMainWindow):
         # `_anchor_tb_buttons` stay visible even on compact windows;
         # `_responsive_tb_buttons` are shown progressively as window width increases and fold into `⋯` when narrow.
         self._anchor_tb_buttons = [
+            self.btn_file,
             self.btn_open,
             self.btn_prev,
             self.btn_next,
@@ -1621,7 +1644,7 @@ class HakuViewWindow(QMainWindow):
         if self.document.apply_caption(spec):
             self._show_document(reset_view=False)
             self._update_ui_state()
-            self.status.showMessage("💬 Caption applied to image (Ctrl+Z to undo, Ctrl+S to save).", 4500)
+            self.status.showMessage("💬 Caption applied to image (Ctrl+Z to undo, Ctrl+S saves as new copy).", 4500)
             return cur
         return None
 
@@ -1893,6 +1916,24 @@ class HakuViewWindow(QMainWindow):
                 "Use Save As (Ctrl+Shift+S) to write the edited frame to a new file.",
             )
             return False
+        if "caption" in self.document.ops:
+            # Captions should never overwrite the original photo on Ctrl+S — save as a new copy instead.
+            orig = self.document.path
+            dest = _next_variant_path(orig, "caption", orig.suffix or ".png")
+            try:
+                how = self._write_document(dest)
+                self.cache.invalidate(dest)
+                self.cache.put(dest, self.document.current)
+                self.document.mark_saved(dest)
+                if self.navigator.folder and dest.parent.resolve() == self.navigator.folder.resolve():
+                    self.navigator.load_target(dest)
+                    self._watch_current()
+                self._update_ui_state()
+                self.status.showMessage(f"💬 Saved captioned copy as {dest.name}{how} (original kept)", 4500)
+                return True
+            except Exception as exc:
+                QMessageBox.critical(self, "Save Error", f"Could not save {dest}:\n{exc}")
+                return False
         try:
             how = self._write_document(self.document.path)
             self.cache.invalidate(self.document.path)
@@ -1931,8 +1972,70 @@ class HakuViewWindow(QMainWindow):
         save_qimage_atomic(doc.current, dest)
         return ""
 
+    @staticmethod
+    def _ext_from_filter(selected_filter: str) -> str:
+        """Extract the first '*.ext' extension from a Qt file-dialog filter string, or ''."""
+        import re
+
+        m = re.search(r"\*(\.[A-Za-z0-9]+)", selected_filter or "")
+        return m.group(1).lower() if m else ""
+
+    def _save_video_as_dialog(self) -> bool:
+        """Convert/Save the current video into another format (e.g. MPEG -> MP4, MKV, WebM, MOV, AVI, GIF)."""
+        src = self.navigator.current_file
+        if src is None:
+            return False
+        default_dest = (
+            src.with_suffix(".mp4")
+            if src.suffix.lower() != ".mp4"
+            else _next_variant_path(src, "converted", ".mp4")
+        )
+        filters = ";;".join([
+            "MP4 Video — H.264 / AAC (*.mp4)",
+            "MKV Video — Matroska (*.mkv)",
+            "WebM Video — VP9 / Opus (*.webm)",
+            "MOV Video — QuickTime (*.mov)",
+            "AVI Video (*.avi)",
+            "MPEG Video (*.mpg *.mpeg)",
+            "Animated GIF (*.gif)",
+            "All Video Files (*.mp4 *.mkv *.webm *.mov *.avi *.mpg *.mpeg *.m4v *.ts *.gif)",
+        ])
+        out_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Save / Convert Video As",
+            str(default_dest),
+            filters,
+        )
+        if not out_path:
+            return False
+        dest = Path(out_path)
+        filter_ext = self._ext_from_filter(selected_filter)
+        if not dest.suffix:
+            dest = dest.with_suffix(filter_ext or ".mp4")
+        elif (
+            filter_ext
+            and not selected_filter.startswith("All ")
+            and dest.suffix.lower() == default_dest.suffix.lower()
+            and filter_ext != dest.suffix.lower()
+        ):
+            dest = dest.with_suffix(filter_ext)
+        if dest.expanduser().resolve() == src.expanduser().resolve():
+            QMessageBox.warning(
+                self,
+                "Save Video As",
+                "Choose a different filename or format so the source video is not overwritten while converting.",
+            )
+            return False
+        target = self.video_view.export_converted_video(dest)
+        if target is not None:
+            self.status.showMessage(f"⏳ Converting {src.name} → {target.name} in the background...", 5000)
+            return True
+        return False
+
     def save_as_dialog(self) -> bool:
-        if self.document is None or self.current_is_video:
+        if self.current_is_video:
+            return self._save_video_as_dialog()
+        if self.document is None:
             return False
         was_unsaved_new = self.document.unsaved_new
         if was_unsaved_new:
@@ -1942,18 +2045,38 @@ class HakuViewWindow(QMainWindow):
             title = "Save New Image"
         else:
             default_path = str(self.document.path)
-            title = "Save Image As"
-        out_path, _ = QFileDialog.getSaveFileName(
+            title = "Save / Convert Image As"
+        image_filters = ";;".join([
+            "All Supported Images (*.png *.jpg *.jpeg *.webp *.heic *.heif *.bmp *.tiff *.tif *.gif *.ico)",
+            "PNG Image (*.png)",
+            "JPEG Image (*.jpg *.jpeg)",
+            "WebP Image (*.webp)",
+            "HEIC / HEIF Image (*.heic *.heif)",
+            "BMP Image (*.bmp)",
+            "TIFF Image (*.tiff *.tif)",
+            "GIF Image (*.gif)",
+            "ICO Icon (*.ico)",
+        ])
+        out_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             title,
             default_path,
-            "Images (*.png *.jpg *.jpeg *.webp *.heic *.heif *.bmp *.tiff)",
+            image_filters,
         )
         if not out_path:
             return False
         dest = Path(out_path)
+        filter_ext = self._ext_from_filter(selected_filter)
         if not dest.suffix:
-            dest = dest.with_suffix(".png")
+            dest = dest.with_suffix(filter_ext or ".png")
+        elif (
+            filter_ext
+            and not selected_filter.startswith("All ")
+            and not was_unsaved_new
+            and dest == self.document.path
+            and filter_ext != dest.suffix.lower()
+        ):
+            dest = dest.with_suffix(filter_ext)
         try:
             if was_unsaved_new and not self.color_bar.is_neutral:
                 self.document.current = adjust_qimage_color(
@@ -2505,6 +2628,9 @@ class HakuViewWindow(QMainWindow):
     def _on_video_speed_done(self, new_path: Path) -> None:
         self._add_new_file_to_folder(new_path, "⏩ Speed-ramped video saved")
 
+    def _on_video_converted(self, new_path: Path) -> None:
+        self._add_new_file_to_folder(new_path, "🎬 Converted video saved")
+
     def export_adjusted_video(self) -> Optional[Path]:
         """Write a copy of the current video with the brightness/contrast baked in (background ffmpeg)."""
         if not self.current_is_video:
@@ -2695,6 +2821,12 @@ class HakuViewWindow(QMainWindow):
         self.btn_prev.setEnabled(self.navigator.count > 1)
         self.btn_next.setEnabled(self.navigator.count > 1)
         self.btn_color.setEnabled(has_media)
+        self.act_file_save.setEnabled(bool(is_img))
+        self.act_file_save_as.setEnabled(bool(is_img or is_vid))
+        self.act_file_export_pdf.setEnabled(bool(is_img))
+        self.act_file_rename.setEnabled(bool(on_disk))
+        self.act_file_trash.setEnabled(bool(on_disk))
+        self.act_file_info.setEnabled(bool(on_disk))
 
         self.btn_edit.setEnabled(is_img or is_vid)
         self.btn_caption.setEnabled(is_img or is_vid)

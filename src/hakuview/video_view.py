@@ -1355,6 +1355,7 @@ class VideoPlayerWidget(QWidget):
     videoCropCompleted = Signal(Path)
     storyboardCompleted = Signal(Path)
     speedExportCompleted = Signal(Path)
+    videoConvertCompleted = Signal(Path)
     colorExportCompleted = Signal(Path)
     colorExportFailed = Signal(str)
     jobStarted = Signal(str)
@@ -2101,6 +2102,28 @@ class VideoPlayerWidget(QWidget):
         ):
             return None
         return dest_path
+
+    def export_converted_video(self, dest_path: Path) -> Optional[Path]:
+        """Convert the current video to `dest_path` (e.g. .mpeg -> .mp4, .mkv, .webm, .gif) in the background."""
+        if self._current_path is None:
+            return None
+        from .video_tools import _ConvertVideoWorker
+
+        dest = Path(dest_path).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dur_s = (self.player.duration() / 1000.0) if self.player.duration() > 0 else None
+        job = _ConvertVideoWorker(
+            self._current_path,
+            dest,
+            source_duration_sec=dur_s,
+        )
+        if not self._start_job(
+            job,
+            self.videoConvertCompleted.emit,
+            lambda err: QMessageBox.warning(self, "Video Conversion Error", err),
+        ):
+            return None
+        return dest
 
     def stop(self) -> None:
         self.banner.setVisible(False)

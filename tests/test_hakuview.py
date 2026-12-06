@@ -3135,6 +3135,89 @@ def test_heic_heif_hif_viewing_saving_and_exif(qtbot, tmp_path: Path) -> None:
     win.close()
 
 
+def test_file_menu_save_as_image_and_video_convert_caption_copy_and_updater_fix(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify File menu + Save As format conversion (image & MPEG->MP4), caption Ctrl+S copy, and updater fix."""
+    import shutil
+    import subprocess
+    from PySide6.QtCore import QProcess
+    from PySide6.QtWidgets import QFileDialog
+    from hakuview.caption_dialog import CaptionSpec
+    from hakuview.installer import _uv_output_shows_updated
+    from hakuview.updater import UpdateRunner
+    from hakuview.video_tools import _ConvertVideoWorker
+    from hakuview.window import HakuViewWindow
+
+    # 1. Create a source PNG and open it in HakuViewWindow
+    src_png = tmp_path / "photo.png"
+    img = QImage(80, 60, QImage.Format.Format_RGB32)
+    img.fill(QColor(15, 90, 180))
+    assert img.save(str(src_png))
+    orig_bytes = src_png.read_bytes()
+
+    win = HakuViewWindow(initial_path=src_png)
+    qtbot.addWidget(win)
+
+    # Top-left File menu is the first anchor button and includes Save As / Convert Format
+    assert win._anchor_tb_buttons[0] is win.btn_file
+    assert win.act_file_save_as.isEnabled()
+
+    # 2. Save As converts PNG -> WebP
+    dest_webp = tmp_path / "photo_converted.webp"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *a, **kw: (str(dest_webp), "WebP Image (*.webp)")),
+    )
+    assert win.save_as_dialog() is True
+    assert dest_webp.exists() and dest_webp.stat().st_size > 0
+    assert win.document.path == dest_webp
+
+    # 3. Adding a caption + Ctrl+S saves as a NEW copy and does NOT overwrite original
+    win.open_path(src_png)
+    spec = CaptionSpec(text="Keep Original Safe")
+    assert win.document.apply_caption(spec) is True
+    assert "caption" in win.document.ops
+    assert win.save_current() is True
+    assert src_png.read_bytes() == orig_bytes  # original untouched!
+    assert win.document.path != src_png
+    assert "_caption" in win.document.path.stem
+    assert win.document.path.exists()
+    win.close()
+
+    # 4. Video format conversion: MPEG -> MP4 via _ConvertVideoWorker
+    if shutil.which("ffmpeg"):
+        src_mpg = tmp_path / "clip.mpeg"
+        subprocess.run(
+            [
+                "ffmpeg", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=duration=1:size=160x120:rate=15",
+                "-c:v", "mpeg2video", str(src_mpg),
+            ],
+            check=True,
+        )
+        dest_mp4 = tmp_path / "clip.mp4"
+        done: list[Path] = []
+        worker = _ConvertVideoWorker(src_mpg, dest_mp4, source_duration_sec=1.0)
+        worker.finished.connect(done.append)
+        worker.run()
+        assert done == [dest_mp4] and dest_mp4.exists() and dest_mp4.stat().st_size > 500
+
+    # 5. Updater false-negative fix: locked Windows .exe after successful uv update -> ok=True
+    assert _uv_output_shows_updated("Updated hakuview v0.9.1 -> v0.9.2\nerror: Access is denied. (os error 5)")
+    assert _uv_output_shows_updated("Nothing to upgrade")
+    assert not _uv_output_shows_updated("error: failed to connect to github.com")
+
+    runner = UpdateRunner()
+    results: list[tuple[bool, str]] = []
+    runner.finished.connect(lambda ok, out: results.append((ok, out)))
+    runner._chunks.append("Updated hakuview v0.9.1 -> v0.9.2\nwarning: os error 32 being used by another process")
+    runner._on_finished(1, QProcess.ExitStatus.NormalExit)
+    assert results and results[0][0] is True
+
+
+
 
 
 

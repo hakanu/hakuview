@@ -405,10 +405,36 @@ def _uninstall_windows_integration() -> str:
     return "Removed HakuView from Explorer (context menu, 'Open with' entries and file types)."
 
 
+def _read_disk_version() -> str:
+    """Read the currently installed HakuView version from disk (bypassing in-memory module cache)."""
+    try:
+        from importlib import metadata
+
+        return metadata.version("hakuview")
+    except Exception:
+        return ""
+
+
+def _uv_output_shows_updated(output: str) -> bool:
+    """True if uv output confirms hakuview was updated/installed (even if Windows locked an .exe stub)."""
+    low = (output or "").lower()
+    if "nothing to upgrade" in low:
+        return True
+    if ("updated hakuview" in low or "installed " in low and "hakuview" in low) and any(
+        hint in low for hint in ("os error 5", "os error 32", "access is denied", "being used by another process")
+    ):
+        return True
+    return False
+
+
 def run_self_update() -> int:
     """Update HakuView using uv tool, pipx, or pip."""
+    from .proc import no_window
+    from .updater import is_newer
+
     pkg_root = Path(__file__).resolve().parents[2]
     is_local_checkout = (pkg_root / "pyproject.toml").exists()
+    before_ver = _read_disk_version()
 
     if is_local_checkout and (pkg_root / ".git").exists() and shutil.which("git"):
         # Check if an upstream tracking branch is configured before attempting git pull
@@ -417,13 +443,14 @@ def run_self_update() -> int:
                 ["git", "-C", str(pkg_root), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
                 capture_output=True,
                 check=False,
+                **no_window(),
             ).returncode
             == 0
         )
 
         if has_upstream:
             print(f"Pulling latest git changes at {pkg_root}...")
-            res = subprocess.run(["git", "-C", str(pkg_root), "pull", "--ff-only"], check=False)
+            res = subprocess.run(["git", "-C", str(pkg_root), "pull", "--ff-only"], check=False, **no_window())
             if res.returncode != 0:
                 print("Warning: git pull failed; proceeding with package upgrade...")
         else:
@@ -436,16 +463,39 @@ def run_self_update() -> int:
             if is_local_checkout
             else ["uv", "tool", "upgrade", "hakuview"]
         )
-        res = subprocess.run(cmd, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, **no_window())
+        combined = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
+        if combined:
+            print(combined)
         if res.returncode == 0:
+            return 0
+        after_ver = _read_disk_version()
+        if (after_ver and before_ver and is_newer(after_ver, before_ver)) or _uv_output_shows_updated(combined):
+            print("HakuView updated successfully.")
             return 0
 
     if shutil.which("pipx"):
         print("Upgrading hakuview via `pipx`...")
-        res = subprocess.run(["pipx", "upgrade", "hakuview"], check=False)
+        res = subprocess.run(["pipx", "upgrade", "hakuview"], check=False, **no_window())
         if res.returncode == 0:
             return 0
 
-    target = str(pkg_root) if is_local_checkout else "hakuview"
+    target = str(pkg_root) if is_local_checkout else "git+https://github.com/hakanu/hakuview.git"
     print("Upgrading hakuview via `pip`...")
-    return subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", target], check=False).returncode
+    res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", target],
+        capture_output=True,
+        text=True,
+        check=False,
+        **no_window(),
+    )
+    combined = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
+    if combined:
+        print(combined)
+    if res.returncode == 0:
+        return 0
+    after_ver = _read_disk_version()
+    if after_ver and before_ver and is_newer(after_ver, before_ver):
+        print("HakuView updated successfully.")
+        return 0
+    return res.returncode

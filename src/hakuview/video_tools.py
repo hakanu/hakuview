@@ -750,3 +750,67 @@ class SpeedRampDialog(QDialog):
     @property
     def use_trim_range(self) -> bool:
         return not self.chk_trim.isHidden() and self.chk_trim.isChecked()
+
+
+# ------------------------------------------------------------------
+# 4. Video Format Conversion (File -> Save As... in video mode)
+# ------------------------------------------------------------------
+
+
+class _ConvertVideoWorker(_FfmpegJob):
+    """Transcodes a video into the target container/codec based on `dest_path.suffix` (e.g. .mpeg -> .mp4)."""
+
+    label = "Video convert"
+
+    def __init__(
+        self,
+        src_path: Path,
+        dest_path: Path,
+        *,
+        source_duration_sec: Optional[float] = None,
+    ) -> None:
+        super().__init__(src_path, dest_path, expected_duration_sec=source_duration_sec)
+
+    def _attempts(self, ffmpeg: str) -> list[tuple[list[str], int]]:
+        ext = self.dest_path.suffix.lower()
+        head = [ffmpeg, "-y", "-i", str(self.src_path)]
+        even_vf = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+
+        if ext in (".mp4", ".m4v", ".mov"):
+            v = [*even_vf, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+            return [
+                (head + v + ["-c:a", "aac", "-b:a", "160k", str(self.dest_path)], 0),
+                (head + v + ["-an", str(self.dest_path)], 0),
+            ]
+        if ext in (".mkv", ".ts"):
+            v = [*even_vf, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"]
+            return [
+                (head + v + ["-c:a", "aac", "-b:a", "160k", str(self.dest_path)], 0),
+                (head + v + ["-an", str(self.dest_path)], 0),
+            ]
+        if ext == ".webm":
+            return [
+                (head + ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus", "-b:a", "128k", str(self.dest_path)], 0),
+                (head + ["-c:v", "libvpx", "-b:v", "1M", "-c:a", "libvorbis", str(self.dest_path)], 0),
+                (head + ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-an", str(self.dest_path)], 0),
+            ]
+        if ext == ".avi":
+            return [
+                (head + ["-c:v", "mpeg4", "-q:v", "4", "-c:a", "libmp3lame", "-q:a", "4", str(self.dest_path)], 0),
+                (head + ["-c:v", "mpeg4", "-q:v", "4", "-c:a", "mp2", "-b:a", "192k", str(self.dest_path)], 0),
+                (head + ["-c:v", "mpeg4", "-q:v", "4", "-an", str(self.dest_path)], 0),
+            ]
+        if ext in (".mpg", ".mpeg"):
+            return [
+                (head + [*even_vf, "-c:v", "mpeg2video", "-q:v", "4", "-c:a", "mp2", "-b:a", "192k", str(self.dest_path)], 0),
+                (head + [*even_vf, "-c:v", "mpeg2video", "-q:v", "4", "-an", str(self.dest_path)], 0),
+            ]
+        if ext == ".gif":
+            gif_vf = "fps=15,scale=min(640\\,iw):-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+            return [
+                (head + ["-vf", gif_vf, "-loop", "0", str(self.dest_path)], 0),
+            ]
+        return [
+            (head + [str(self.dest_path)], 0),
+        ]
+

@@ -139,21 +139,53 @@ class UpdateRunner(QObject):
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
+        self._chunks: list[str] = []
+        self._emitted = False
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self._on_ready_read)
         self.process.finished.connect(self._on_finished)
         self.process.errorOccurred.connect(self._on_error)
 
     def start(self) -> None:
+        self._chunks.clear()
+        self._emitted = False
         self.process.start(sys.executable, ["-m", "hakuview.cli", "--update"])
 
+    def _on_ready_read(self) -> None:
+        chunk = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if chunk:
+            self._chunks.append(chunk)
+
     def _output(self) -> str:
-        return bytes(self.process.readAll()).decode("utf-8", errors="replace")
+        self._on_ready_read()
+        tail = bytes(self.process.readAll()).decode("utf-8", errors="replace")
+        if tail:
+            self._chunks.append(tail)
+        return "".join(self._chunks)
+
+    def _emit_once(self, ok: bool, output: str) -> None:
+        if self._emitted:
+            return
+        self._emitted = True
+        self.finished.emit(ok, output)
 
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        output = self._output()
         ok = exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0
-        self.finished.emit(ok, self._output())
+        if not ok:
+            # On Windows, uv/pip can update site-packages cleanly and still exit non-zero
+            # when the running GUI holds a lock on the launcher .exe; verify disk version too.
+            try:
+                from .installer import _read_disk_version, _uv_output_shows_updated
+
+                disk_ver = _read_disk_version()
+                if (disk_ver and is_newer(disk_ver, __version__)) or _uv_output_shows_updated(output):
+                    ok = True
+            except Exception:
+                pass
+        self._emit_once(ok, output)
 
     def _on_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart:
-            self.finished.emit(False, f"Could not start the updater: {self.process.errorString()}")
+            self._emit_once(False, f"Could not start the updater: {self.process.errorString()}")
