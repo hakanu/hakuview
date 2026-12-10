@@ -3217,6 +3217,147 @@ def test_file_menu_save_as_image_and_video_convert_caption_copy_and_updater_fix(
     assert results and results[0][0] is True
 
 
+def test_video_scroll_volume_and_zoom_pan(tmp_path: Path, qtbot) -> None:
+    """Scroll up/down adjusts video volume; Ctrl+Scroll / Ctrl++ zooms and mouse drag pans."""
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    vid_path = tmp_path / "clip.mp4"
+    vid_path.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    win = HakuViewWindow(initial_path=vid_path)
+    qtbot.addWidget(win)
+    win.resize(800, 600)
+    win.show()
+
+    vv = win.video_view
+    assert win.current_is_video
+    assert vv.video_stack.currentWidget() is vv.video_widget
+    assert not vv.is_zoomed
+
+    def send_wheel(widget, delta_y: int, ctrl: bool = False, pos: QPointF = QPointF(400, 300)) -> None:
+        mods = Qt.KeyboardModifier.ControlModifier if ctrl else Qt.KeyboardModifier.NoModifier
+        ev = QWheelEvent(
+            pos,
+            pos,
+            QPoint(0, 0),
+            QPoint(0, delta_y),
+            Qt.MouseButton.NoButton,
+            mods,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(widget, ev)
+
+    # 1. Plain wheel up / down adjusts volume by ±5%
+    vv.set_volume(50)
+    vv.set_muted(True)
+    send_wheel(vv.video_widget, 120, ctrl=False)
+    assert vv.volume == 55
+    assert not vv.audio.isMuted()
+
+    send_wheel(vv.video_widget, -120, ctrl=False)
+    assert vv.volume == 50
+
+    # Clamps cleanly at 0 and 100
+    vv.set_volume(2)
+    send_wheel(vv.video_widget, -120, ctrl=False)
+    assert vv.volume == 0
+    vv.set_volume(98)
+    send_wheel(vv.video_widget, 120, ctrl=False)
+    assert vv.volume == 100
+
+    # 2. Ctrl+Scroll Up zooms in and switches to AdjustedVideoView
+    send_wheel(vv.video_widget, 120, ctrl=True, pos=QPointF(200, 150))
+    assert vv.is_zoomed
+    assert vv.zoom_factor > 1.1
+    assert vv.video_stack.currentWidget() is vv.adjusted_view
+    assert "%" in win.lbl_zoom.text()
+
+    # Plain wheel while zoomed still adjusts volume (handled by AdjustedVideoView)
+    vv.set_volume(60)
+    send_wheel(vv.adjusted_view, 120, ctrl=False)
+    assert vv.volume == 65
+
+    # 3. Ctrl++ / Ctrl+- / 0 / Esc shortcuts
+    z_before = vv.zoom_factor
+    win._on_key_ctrl_plus()
+    assert vv.zoom_factor > z_before
+
+    # Seed a dummy image so paint/clamp math uses exact aspect ratio and test mouse-drag panning
+    sample = QImage(640, 480, QImage.Format.Format_RGB32)
+    sample.fill(QColor(40, 80, 120))
+    vv.adjusted_view._source = sample
+    vv.adjusted_view._image = sample
+    vv.set_zoom(2.5)
+    vv.adjusted_view.set_pan_offset(QPointF(0.0, 0.0))
+
+    clicks: list[bool] = []
+    vv.adjusted_view.clicked.connect(lambda: clicks.append(True))
+
+    p0 = QPointF(300.0, 250.0)
+    p1 = QPointF(380.0, 210.0)
+    QApplication.sendEvent(
+        vv.adjusted_view,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            p0,
+            p0,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QApplication.sendEvent(
+        vv.adjusted_view,
+        QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            p1,
+            p1,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QApplication.sendEvent(
+        vv.adjusted_view,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            p1,
+            p1,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    assert vv.adjusted_view.pan_offset.x() > 0
+    assert vv.adjusted_view.pan_offset.y() < 0
+    # Dragging should not trigger single-click play/pause
+    qtbot.wait(260)
+    assert clicks == []
+
+    # 4. Interop with color adjustment: resetting zoom keeps AdjustedVideoView if color is active
+    vv.set_color_scaling(25, 0)
+    win._on_key_zero()
+    assert not vv.is_zoomed
+    assert vv.color_adjusting
+    assert vv.video_stack.currentWidget() is vv.adjusted_view
+
+    # Resetting color returns to hardware video_widget when zoom is 1.0
+    vv.set_color_scaling(0, 0)
+    assert vv.video_stack.currentWidget() is vv.video_widget
+
+    # Esc resets video zoom
+    win._on_key_ctrl_plus()
+    assert vv.is_zoomed
+    win._on_escape()
+    assert not vv.is_zoomed
+    assert vv.video_stack.currentWidget() is vv.video_widget
+    win.close()
+
+
+
 
 
 

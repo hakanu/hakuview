@@ -276,6 +276,8 @@ class HakuViewWindow(QMainWindow):
             vv.jobCancelled.connect(self._on_bg_job_cancelled)
             vv.infoRequested.connect(self.show_media_info_dialog)
             vv.screencapRequested.connect(self.save_video_screencap)
+            vv.zoomChanged.connect(self._on_video_zoom_changed)
+            vv.volumeStepped.connect(self._on_video_volume_stepped)
             vv.playbackFailed.connect(lambda msg: self.status.showMessage(f"⚠ {msg}", 8000))
             self.stack.addWidget(vv)
             self._video_view = vv
@@ -531,7 +533,7 @@ class HakuViewWindow(QMainWindow):
         self.btn_goto.setEnabled(False)
         self.toolbar.addSeparator()
 
-        self.btn_fit = self._add_tb_button("Fit", self.canvas.zoom_fit, "Fit image to window", "0")
+        self.btn_fit = self._add_tb_button("Fit", self._on_key_zero, "Fit image to window / reset video zoom", "0")
         self.btn_actual = self._add_tb_button("1:1", self.canvas.zoom_actual, "Actual pixel size (100%)", "1")
         self.btn_fullscreen = self._add_tb_button("⛶", self.toggle_fullscreen, "Toggle fullscreen", "F / F11")
         self.btn_info = self._add_tb_button(
@@ -844,8 +846,10 @@ class HakuViewWindow(QMainWindow):
             (("T",), self._on_key_t, "T", "Video: export trimmed clip — Image: add caption text"),
             (("M",), self._on_key_m, "M", "Mute / unmute video"),
             (("F", "F11"), self.toggle_fullscreen, "F / F11 / Double-Click", "Toggle Fullscreen"),
-            (("+", "="), self._on_key_plus, "+ / - or Wheel", "Zoom image — video: playback speed up / down"),
+            (("+", "="), self._on_key_plus, "+ / - or Wheel", "Zoom image — video: playback speed up / down (Wheel: volume)"),
             (("-",), self._on_key_minus, None, None),
+            (("Ctrl++", "Ctrl+="), self._on_key_ctrl_plus, "Ctrl + / - / Wheel", "Zoom video (drag to pan) or image"),
+            (("Ctrl+-",), self._on_key_ctrl_minus, None, None),
             ((",",), lambda: self._on_key_frame_step(-1), ", / .", "Video: step one frame back / forward"),
             ((".",), lambda: self._on_key_frame_step(1), None, None),
             (("Ctrl+C",), self.copy_image_to_clipboard, "Ctrl+C", "Copy image (or current video frame)"),
@@ -853,7 +857,7 @@ class HakuViewWindow(QMainWindow):
             (("Ctrl+V",), self.paste_image_overlay, "Ctrl+V / Ctrl+Shift+V", "Paste clipboard image (into empty window or floating overlay)"),
             (("Ctrl+Shift+V",), self.insert_overlay_from_file_dialog, None, None),
             (("F2",), self.rename_current_file, "F2", "Rename file"),
-            (("0",), self.canvas.zoom_fit, "0 / 1", "Fit to window / 100% 1:1 size"),
+            (("0", "Ctrl+0"), self._on_key_zero, "0 / Ctrl+0 / 1", "Fit to window (or reset video zoom) / 100% 1:1 size"),
             (("1",), self.canvas.zoom_actual, None, None),
             (("Ctrl+A",), self.canvas.select_all, "Ctrl+A", "Select whole image for cropping"),
         ]
@@ -910,6 +914,24 @@ class HakuViewWindow(QMainWindow):
             self.status.showMessage(f"Speed {self.video_view.step_speed(-1):g}×", 1500)
         else:
             self.canvas.zoom_out()
+
+    def _on_key_ctrl_plus(self) -> None:
+        if self.current_is_video:
+            self.video_view.zoom_in()
+        else:
+            self.canvas.zoom_in()
+
+    def _on_key_ctrl_minus(self) -> None:
+        if self.current_is_video:
+            self.video_view.zoom_out()
+        else:
+            self.canvas.zoom_out()
+
+    def _on_key_zero(self) -> None:
+        if self.current_is_video:
+            self.video_view.reset_zoom()
+        else:
+            self.canvas.zoom_fit()
 
     def _on_key_frame_step(self, direction: int) -> None:
         if self.current_is_video:
@@ -1022,6 +1044,9 @@ class HakuViewWindow(QMainWindow):
             self.cancel_paste_overlay()
         elif self.color_bar.isVisible():
             self.toggle_color_bar()
+        elif self.current_is_video and self.video_view.is_zoomed:
+            self.video_view.reset_zoom()
+            self.status.showMessage("Video zoom reset (100%).", 1500)
         elif self.current_is_video and self.video_view.has_trim_points():
             self.video_view.clear_trim()
             self.status.showMessage("Trim markers cleared.", 2000)
@@ -2752,8 +2777,27 @@ class HakuViewWindow(QMainWindow):
     def _on_zoom_changed(self, scale: float) -> None:
         if not self.current_is_video and self.document is not None:
             self.lbl_zoom.setText(f"{int(round(scale * 100))}%")
+        elif self.current_is_video and self._video_view is not None and self._video_view.is_zoomed:
+            self.lbl_zoom.setText(f"{int(round(self._video_view.zoom_factor * 100))}%")
         else:
             self.lbl_zoom.setText("")
+
+    def _on_video_zoom_changed(self, zoom: float) -> None:
+        if not self.current_is_video:
+            return
+        if zoom > 1.0:
+            pct = int(round(zoom * 100))
+            self.lbl_zoom.setText(f"{pct}%")
+            self.status.showMessage(f"🔍 Video zoom: {pct}% (drag to pan, 0 or Esc to reset)", 2000)
+        else:
+            self.lbl_zoom.setText("")
+            self.status.showMessage("🔍 Video zoom: 100% (Fit)", 1500)
+
+    def _on_video_volume_stepped(self, volume: int, muted: bool) -> None:
+        if not self.current_is_video:
+            return
+        icon = "🔇" if (muted or volume == 0) else "🔊"
+        self.status.showMessage(f"{icon} Volume: {volume}%", 1500)
 
     def _estimated_document_bytes(self) -> int:
         if self.document is None or self.document.current.isNull():
@@ -2872,7 +2916,7 @@ class HakuViewWindow(QMainWindow):
                 f"Compress & save as a variant in the same folder  (K)\nPreset: {label} — arrow to change"
             )
         self.btn_compress.setEnabled((is_img and on_disk) or is_vid)
-        self.btn_fit.setEnabled(is_img)
+        self.btn_fit.setEnabled(is_img or is_vid)
         self.btn_actual.setEnabled(is_img)
         self.btn_info.setEnabled(on_disk)
 

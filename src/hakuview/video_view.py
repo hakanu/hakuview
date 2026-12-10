@@ -9,7 +9,7 @@ import subprocess
 from typing import List, Optional
 
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, QSizeF, QThread, QThreadPool, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -1251,27 +1251,42 @@ class _ClickToPlayMixin:
 
 
 class ClickableVideoWidget(_ClickToPlayMixin, QVideoWidget):
-    """Hardware-accelerated video output used when no color adjustment is active."""
+    """Hardware-accelerated video output used when no color adjustment or zoom is active."""
 
     clicked = Signal()
     doubleClicked = Signal()
+    wheelScrolled = Signal(int, bool, QPointF)  # (angle_delta_y, ctrl_held, position)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._init_click_timer()
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.wheelScrolled.emit(delta, ctrl, event.position())
+            event.accept()
+            return
+        super().wheelEvent(event)
+
 
 class AdjustedVideoView(_ClickToPlayMixin, QWidget):
-    """Video output that applies a brightness/contrast LUT to every frame before painting it.
+    """Video output that supports live brightness/contrast LUT and interactive zoom & pan.
 
     QVideoWidget renders on its own native/GPU surface, so nothing painted on top of it can
-    change the video's pixels. This view instead receives decoded frames from its own
-    QVideoSink, scales them down to the view size, runs them through the color LUT and paints
-    them. It costs CPU, so the player only routes video here while an adjustment is active.
+    change the video's pixels or zoom/pan the viewport. This view instead receives decoded
+    frames from its own QVideoSink, optionally runs them through the color LUT, and paints
+    them with QPainter. It costs CPU, so the player only routes video here while a color
+    adjustment or zoom (> 1.0x) is active.
     """
 
     clicked = Signal()
     doubleClicked = Signal()
+    wheelScrolled = Signal(int, bool, QPointF)  # (angle_delta_y, ctrl_held, position)
+
+    MIN_ZOOM = 1.0
+    MAX_ZOOM = 8.0
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1282,11 +1297,85 @@ class AdjustedVideoView(_ClickToPlayMixin, QWidget):
         self._source: Optional[QImage] = None  # latest frame, scaled to the view, before the LUT
         self._image: Optional[QImage] = None  # what gets painted
         self._pending: Optional[QVideoFrame] = None
+        self._zoom: float = 1.0
+        self._pan_offset: QPointF = QPointF(0.0, 0.0)
+        self._press_pos: Optional[QPointF] = None
+        self._press_pan: QPointF = QPointF(0.0, 0.0)
+        self._is_panning: bool = False
         # Frames arrive faster than we may process them; coalesce so only the newest is converted.
         self._process_timer = QTimer(self)
         self._process_timer.setSingleShot(True)
         self._process_timer.setInterval(0)
         self._process_timer.timeout.connect(self._process_pending)
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    @property
+    def pan_offset(self) -> QPointF:
+        return QPointF(self._pan_offset)
+
+    def _fit_size(self) -> Optional[QSizeF]:
+        if self._image is None or self._image.isNull():
+            return None
+        return self._image.deviceIndependentSize().scaled(QSizeF(self.size()), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def _clamp_pan(self, pan: QPointF) -> QPointF:
+        if self._zoom <= 1.0:
+            return QPointF(0.0, 0.0)
+        fit = self._fit_size()
+        if fit is None:
+            draw_w = self.width() * self._zoom
+            draw_h = self.height() * self._zoom
+        else:
+            draw_w = fit.width() * self._zoom
+            draw_h = fit.height() * self._zoom
+        max_x = max(0.0, (draw_w - self.width()) / 2.0)
+        max_y = max(0.0, (draw_h - self.height()) / 2.0)
+        return QPointF(
+            max(-max_x, min(max_x, pan.x())),
+            max(-max_y, min(max_y, pan.y())),
+        )
+
+    def _update_cursor(self) -> None:
+        if self._zoom > 1.0:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor if self._is_panning else Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None) -> float:
+        new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, float(zoom)))
+        if new_zoom <= 1.01:
+            new_zoom = 1.0
+        old_zoom = self._zoom
+        self._zoom = new_zoom
+        if new_zoom <= 1.0:
+            self._pan_offset = QPointF(0.0, 0.0)
+            self._press_pos = None
+            self._is_panning = False
+        else:
+            ratio = new_zoom / max(1e-6, old_zoom)
+            center = QRectF(self.rect()).center()
+            pt = anchor if anchor is not None else center
+            new_pan = (pt - center) - (pt - center - self._pan_offset) * ratio
+            self._pan_offset = self._clamp_pan(new_pan)
+        self._update_cursor()
+        if new_zoom > old_zoom:
+            cur_frame = self.sink.videoFrame()
+            if cur_frame.isValid():
+                self._pending = cur_frame
+                self._process_pending()
+        self.update()
+        return self._zoom
+
+    def set_pan_offset(self, pan: QPointF) -> QPointF:
+        self._pan_offset = self._clamp_pan(pan)
+        self.update()
+        return QPointF(self._pan_offset)
+
+    def reset_zoom(self) -> None:
+        self.set_zoom(1.0)
 
     def set_lut(self, lut: Optional[List[int]]) -> None:
         self._lut = lut
@@ -1301,6 +1390,8 @@ class AdjustedVideoView(_ClickToPlayMixin, QWidget):
         self._pending = None
         self._source = None
         self._image = None
+        self._press_pos = None
+        self._is_panning = False
         self.update()
 
     def _on_frame(self, frame: QVideoFrame) -> None:
@@ -1316,6 +1407,10 @@ class AdjustedVideoView(_ClickToPlayMixin, QWidget):
         if image.isNull():
             return
         target = self.size() * self.devicePixelRatioF()
+        if self._zoom > 1.0:
+            # Preserve higher source detail while zoomed in so the magnified viewport stays sharp.
+            zoom_cap = min(self._zoom, 4.0)
+            target = QSize(max(1, int(target.width() * zoom_cap)), max(1, int(target.height() * zoom_cap)))
         if image.width() > target.width() or image.height() > target.height():
             image = image.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self._source = image
@@ -1326,15 +1421,78 @@ class AdjustedVideoView(_ClickToPlayMixin, QWidget):
             self._image = apply_color_lut(self._source, self._lut) if self._lut else self._source
         self.update()
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.wheelScrolled.emit(delta, ctrl, event.position())
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._zoom > 1.0:
+            self._press_pos = event.position()
+            self._press_pan = QPointF(self._pan_offset)
+            self._is_panning = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._zoom > 1.0
+            and self._press_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            delta = event.position() - self._press_pos
+            if not self._is_panning and delta.manhattanLength() >= 4.0:
+                self._is_panning = True
+                self._click_timer.stop()
+            if self._is_panning:
+                self._pan_offset = self._clamp_pan(self._press_pan + delta)
+                self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            was_panning = self._is_panning
+            self._press_pos = None
+            self._is_panning = False
+            self._update_cursor()
+            if not was_panning:
+                self._click_timer.start()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = None
+            self._is_panning = False
+            self._update_cursor()
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._zoom > 1.0:
+            self._pan_offset = self._clamp_pan(self._pan_offset)
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
         if self._image is not None and not self._image.isNull():
-            size = self._image.deviceIndependentSize().scaled(QSizeF(self.size()), Qt.AspectRatioMode.KeepAspectRatio)
-            target = QRectF(QPointF(0, 0), size)
-            target.moveCenter(QRectF(self.rect()).center())
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(target, self._image)
+            fit = self._fit_size()
+            if fit is not None:
+                draw_size = QSizeF(fit.width() * self._zoom, fit.height() * self._zoom)
+                self._pan_offset = self._clamp_pan(self._pan_offset)
+                target = QRectF(QPointF(0, 0), draw_size)
+                target.moveCenter(QRectF(self.rect()).center() + self._pan_offset)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(target, self._image)
         painter.end()
 
 
@@ -1365,6 +1523,8 @@ class VideoPlayerWidget(QWidget):
     playbackFailed = Signal(str)  # user-facing message
     infoRequested = Signal()
     screencapRequested = Signal()
+    zoomChanged = Signal(float)
+    volumeStepped = Signal(int, bool)  # (volume 0..100, muted)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1373,6 +1533,8 @@ class VideoPlayerWidget(QWidget):
         self.loop: bool = True  # replay at the end when not in a slideshow
         self.ab_loop: bool = False  # loop strictly between [trim_in_ms, trim_out_ms]
         self._slider_dragging: bool = False
+        self._color_active: bool = False
+        self._vol_wheel_accum: int = 0
         self.trim_in_ms: Optional[int] = None
         self.trim_out_ms: Optional[int] = None
 
@@ -1385,11 +1547,13 @@ class VideoPlayerWidget(QWidget):
         self.video_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.video_widget.clicked.connect(self.toggle_play_pause)
         self.video_widget.doubleClicked.connect(self.doubleClicked.emit)
+        self.video_widget.wheelScrolled.connect(self._on_video_wheel)
         self.player.setVideoOutput(self.video_widget)
 
         self.adjusted_view = AdjustedVideoView(self)
         self.adjusted_view.clicked.connect(self.toggle_play_pause)
         self.adjusted_view.doubleClicked.connect(self.doubleClicked.emit)
+        self.adjusted_view.wheelScrolled.connect(self._on_video_wheel)
 
         # Normal playback uses the GPU-backed QVideoWidget; color adjustments switch to AdjustedVideoView.
         self.video_stack = QStackedWidget(self)
@@ -1586,6 +1750,8 @@ class VideoPlayerWidget(QWidget):
         self._finished_emitted = False
         self.clear_trim()
         self.set_color_scaling(0, 0)
+        self.reset_zoom()
+        self._vol_wheel_accum = 0
         self.banner.setVisible(False)
 
         # Probe for AV1 streams off the UI thread (ffprobe can take a second or more);
@@ -2129,6 +2295,8 @@ class VideoPlayerWidget(QWidget):
         self.banner.setVisible(False)
         self.clear_trim()
         self.set_color_scaling(0, 0)
+        self.reset_zoom()
+        self._vol_wheel_accum = 0
         self.player.stop()
         self.player.setSource(QUrl())
 
@@ -2165,34 +2333,104 @@ class VideoPlayerWidget(QWidget):
     def set_volume(self, value: int) -> None:
         self.volume_slider.setValue(max(0, min(100, int(value))))
 
+    def step_volume(self, delta: int) -> int:
+        """Adjust volume by `delta` percentage points (clamped 0..100), unmuting on positive steps."""
+        if delta > 0 and self.audio.isMuted():
+            self.set_muted(False)
+        new_val = max(0, min(100, self.volume + int(delta)))
+        self.set_volume(new_val)
+        if new_val == 0 and not self.audio.isMuted():
+            self.mute_btn.setText("🔇")
+        elif new_val > 0 and not self.audio.isMuted():
+            self.mute_btn.setText("🔊")
+        self.volumeStepped.emit(new_val, self.audio.isMuted())
+        return new_val
+
     def _on_volume_changed(self, value: int) -> None:
         self.audio.setVolume(value / 100.0)
         if value > 0 and self.audio.isMuted():
             self.audio.setMuted(False)
             self.mute_btn.setText("🔊")
+        elif value == 0 and not self.audio.isMuted():
+            self.mute_btn.setText("🔇")
+        elif value > 0 and not self.audio.isMuted():
+            self.mute_btn.setText("🔊")
+
+    def _on_video_wheel(self, delta: int, ctrl: bool, pos: QPointF) -> None:
+        if ctrl:
+            if delta > 0:
+                self.zoom_in(1.18, anchor=pos)
+            else:
+                self.zoom_out(1.18, anchor=pos)
+            return
+        self._vol_wheel_accum += delta
+        step = 0
+        while abs(self._vol_wheel_accum) >= 120:
+            if self._vol_wheel_accum > 0:
+                step += 5
+                self._vol_wheel_accum -= 120
+            else:
+                step -= 5
+                self._vol_wheel_accum += 120
+        if step != 0:
+            self.step_volume(step)
+
+    @property
+    def zoom_factor(self) -> float:
+        return self.adjusted_view.zoom
+
+    @property
+    def is_zoomed(self) -> bool:
+        return self.adjusted_view.zoom > 1.0
 
     @property
     def color_adjusting(self) -> bool:
+        return self._color_active
+
+    @property
+    def _using_custom_view(self) -> bool:
         return self.video_stack.currentWidget() is self.adjusted_view
 
-    def set_color_scaling(self, brightness: int, contrast: int) -> None:
-        """Apply brightness/contrast to live playback (0, 0 returns to the hardware video path)."""
-        active = brightness != 0 or contrast != 0
-        self.adjusted_view.set_lut(color_lut(brightness, contrast) if active else None)
-        if active and not self.color_adjusting:
+    def _sync_video_output(self) -> None:
+        needs_custom = self._color_active or self.is_zoomed
+        if needs_custom and not self._using_custom_view:
             paused_frame = self.video_widget.videoSink().videoFrame()
             self.player.setVideoSink(self.adjusted_view.sink)
             self.video_stack.setCurrentWidget(self.adjusted_view)
             self.adjusted_view.show_frame(paused_frame)
-        elif not active and self.color_adjusting:
+        elif not needs_custom and self._using_custom_view:
             self.player.setVideoOutput(self.video_widget)
             self.video_stack.setCurrentWidget(self.video_widget)
             self.adjusted_view.clear()
 
+    def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None) -> float:
+        old_zoom = self.adjusted_view.zoom
+        new_zoom = self.adjusted_view.set_zoom(zoom, anchor=anchor)
+        self._sync_video_output()
+        if abs(new_zoom - old_zoom) > 1e-4:
+            self.zoomChanged.emit(new_zoom)
+        return new_zoom
+
+    def zoom_in(self, factor: float = 1.25, anchor: Optional[QPointF] = None) -> float:
+        return self.set_zoom(self.adjusted_view.zoom * factor, anchor=anchor)
+
+    def zoom_out(self, factor: float = 1.25, anchor: Optional[QPointF] = None) -> float:
+        return self.set_zoom(self.adjusted_view.zoom / factor, anchor=anchor)
+
+    def reset_zoom(self) -> None:
+        self.set_zoom(1.0)
+
+    def set_color_scaling(self, brightness: int, contrast: int) -> None:
+        """Apply brightness/contrast to live playback (0, 0 returns to the hardware video path when unzoomed)."""
+        active = brightness != 0 or contrast != 0
+        self._color_active = active
+        self.adjusted_view.set_lut(color_lut(brightness, contrast) if active else None)
+        self._sync_video_output()
+
     def grab_current_frame(self) -> Optional[QImage]:
         """Extract the current video frame as a high-resolution QImage."""
         try:
-            sink = self.adjusted_view.sink if self.color_adjusting else self.video_widget.videoSink()
+            sink = self.adjusted_view.sink if self._using_custom_view else self.video_widget.videoSink()
             if sink:
                 frame = sink.videoFrame()
                 if frame.isValid():
