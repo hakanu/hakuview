@@ -214,24 +214,46 @@ def test_slideshow_cycles_through_videos(tmp_path: Path, qtbot) -> None:
 
     assert win.current_is_video
     assert win.navigator.current_file == vid_path
+    assert win.slideshow_video_mode == "finish"
 
-    # Start slideshow while viewing video (F5)
+    # Default "finish" mode: slideshow waits for the video to end instead of firing the timer
     win.set_slideshow(True)
     assert win.slideshow_active
+    assert not win.slideshow_timer.isActive()
+
+    # Video completion signal advances to the next file (image), which starts the interval timer
+    win._on_video_finished_in_slideshow()
+    assert win.navigator.current_file == tmp_path / "img2.png"
+    assert not win.current_is_video
     assert win.slideshow_timer.isActive()
 
-    # Slideshow tick advances to next file
+    # Advancing from image back to video stops the interval timer in "finish" mode
+    win._on_slideshow_tick()
+    assert win.navigator.current_file == vid_path
+    assert win.current_is_video
+    assert not win.slideshow_timer.isActive()
+
+    # Switching to "interval" mode mid-video starts the flat preview timer immediately
+    win.set_slideshow_video_mode("interval")
+    assert win.slideshow_timer.isActive()
+    assert win.slideshow_timer.interval() == int(win.slideshow_interval_sec * 1000)
+
+    # Slideshow tick advances to the next file after the preview interval
     win._on_slideshow_tick()
     assert win.navigator.current_file == tmp_path / "img2.png"
     assert not win.current_is_video
 
-    # Advancing back to video keeps slideshow timer running
+    # Advancing back to video in "interval" mode keeps the flat preview timer running
     win._on_slideshow_tick()
     assert win.navigator.current_file == vid_path
     assert win.current_is_video
     assert win.slideshow_timer.isActive()
 
-    # Video completion signal also advances immediately
+    # Switching back to "finish" mode mid-video stops the timer again
+    win.set_slideshow_video_mode("finish")
+    assert not win.slideshow_timer.isActive()
+
+    # Video completion signal still advances immediately
     win._on_video_finished_in_slideshow()
     assert win.navigator.current_file == tmp_path / "img2.png"
 
@@ -1089,6 +1111,7 @@ def test_settings_dialog_saves_and_applies_preferences(tmp_path: Path, qtbot, mo
         dlg.combo_wheel.setCurrentIndex(dlg.combo_wheel.findData("navigate"))
         dlg.combo_compress.setCurrentIndex(dlg.combo_compress.findData("webp_q80"))
         dlg.spin_interval.setValue(7.5)
+        dlg.combo_slideshow_video.setCurrentIndex(dlg.combo_slideshow_video.findData("interval"))
         dlg.chk_loop.setChecked(False)
         dlg.chk_updates.setChecked(False)
         dlg.accept()
@@ -1102,11 +1125,18 @@ def test_settings_dialog_saves_and_applies_preferences(tmp_path: Path, qtbot, mo
     assert win.canvas.wheel_navigates
     assert win.compress_mode == "webp_q80"
     assert win.spin_interval.value() == 7.5
+    assert win.slideshow_video_mode == "interval"
+    assert win._slideshow_video_actions["interval"].isChecked()
     assert not win.video_view.loop
     assert not win.update_settings.check_on_startup
 
     fresh = AppSettings()  # persisted
-    assert (fresh.sort_mode, fresh.wheel_action, fresh.compression_mode) == ("size", "navigate", "webp_q80")
+    assert (fresh.sort_mode, fresh.wheel_action, fresh.compression_mode, fresh.slideshow_video_mode) == (
+        "size",
+        "navigate",
+        "webp_q80",
+        "interval",
+    )
 
 
 def test_session_restores_geometry_last_folder_and_volume(tmp_path: Path, qtbot, monkeypatch) -> None:

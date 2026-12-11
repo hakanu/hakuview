@@ -76,7 +76,7 @@ from .image_ops import (
 )
 from .installer import ensure_hakuview_ico
 from .proc import gui_python
-from .settings import AppSettings
+from .settings import SLIDESHOW_VIDEO_MODES, AppSettings
 from . import theme
 from .updater import RELEASES_URL, UpdateChecker, UpdateRunner, UpdateSettings, can_self_update, is_newer
 from .widgets import FullscreenControls, chevron_icon, menu_position_under, three_dots_icon
@@ -115,6 +115,7 @@ class HakuViewWindow(QMainWindow):
         # Slideshow state (an explicit --interval wins over the saved preference)
         self.slideshow_active: bool = False
         self.slideshow_random: bool = False
+        self.slideshow_video_mode: str = self.app_settings.slideshow_video_mode
         interval = slideshow_interval if slideshow_interval is not None else self.app_settings.slideshow_interval
         self.slideshow_interval_sec: float = max(0.5, float(interval))
         self.slideshow_timer = QTimer(self)
@@ -194,6 +195,7 @@ class HakuViewWindow(QMainWindow):
         self.set_compression_mode(s.compression_mode)
         self.spin_interval.setValue(self.slideshow_interval_sec)
         self.chk_shuffle.setChecked(s.slideshow_shuffle)
+        self.set_slideshow_video_mode(s.slideshow_video_mode, persist=False)
         if self._video_view is not None:
             self._video_view.loop = s.video_loop
 
@@ -233,6 +235,7 @@ class HakuViewWindow(QMainWindow):
             s.video_muted = self._video_view.audio.isMuted()
         s.slideshow_interval = self.slideshow_interval_sec
         s.slideshow_shuffle = self.slideshow_random
+        s.slideshow_video_mode = self.slideshow_video_mode
         if s.remember_session:
             s.window_geometry = self.saveGeometry()
             if self.navigator.folder is not None:
@@ -513,8 +516,19 @@ class HakuViewWindow(QMainWindow):
         options_action = QWidgetAction(self.slideshow_menu)
         options_action.setDefaultWidget(options)
         self.slideshow_menu.addAction(options_action)
+        self.slideshow_menu.addSeparator()
+        self._slideshow_video_group = QActionGroup(self.slideshow_menu)
+        self._slideshow_video_actions = {}
+        for mode_id, label in (
+            ("finish", "Videos: Wait until video ends"),
+            ("interval", "Videos: Preview for interval"),
+        ):
+            act = self.slideshow_menu.addAction(label, lambda m=mode_id: self.set_slideshow_video_mode(m))
+            act.setCheckable(True)
+            self._slideshow_video_group.addAction(act)
+            self._slideshow_video_actions[mode_id] = act
         self.btn_slideshow = self._add_tb_dropdown(
-            "▶ Slideshow", "Start/stop the slideshow  (W / F5) — arrow: interval & shuffle",
+            "▶ Slideshow", "Start/stop the slideshow  (W / F5) — arrow: interval, shuffle & video mode",
             self.slideshow_menu, "slideshowButton", slot=self.toggle_slideshow, checkable=True,
         )
         self.btn_shuffle_jump = self._add_tb_button(
@@ -2514,15 +2528,28 @@ class HakuViewWindow(QMainWindow):
         if active:
             self.btn_slideshow.setText("⏹ Stop")
             self._start_slideshow_timer()
+            video_label = "wait for videos" if self.slideshow_video_mode == "finish" else "interval preview for videos"
             self.status.showMessage(
                 f"Slideshow started ({self.slideshow_interval_sec:.1f}s interval, "
-                f"{'shuffle' if self.slideshow_random else 'sequential'})",
+                f"{'shuffle' if self.slideshow_random else 'sequential'}, {video_label})",
                 3000,
             )
         else:
             self.btn_slideshow.setText("▶ Slideshow")
             self.slideshow_timer.stop()
             self.status.showMessage("Slideshow stopped", 2000)
+
+    def set_slideshow_video_mode(self, mode: str, *, persist: bool = True) -> None:
+        if mode not in SLIDESHOW_VIDEO_MODES:
+            mode = "finish"
+        self.slideshow_video_mode = mode
+        if persist:
+            self.app_settings.slideshow_video_mode = mode
+        act = self._slideshow_video_actions.get(mode)
+        if act is not None:
+            act.setChecked(True)
+        if self.slideshow_active and self.current_is_video:
+            self._start_slideshow_timer()
 
     def _start_slideshow_timer(self) -> None:
         if not self.slideshow_active:
@@ -2531,16 +2558,21 @@ class HakuViewWindow(QMainWindow):
         if self.current_is_video:
             from PySide6.QtMultimedia import QMediaPlayer
 
-            if self.video_view.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                self.video_view.player.play()
-            dur = self.video_view.player.duration()
-            pos = self.video_view.player.position()
-            remaining_ms = (dur - pos) if (dur > 0 and dur > pos) else 0
-            if 0 < remaining_ms <= 30000:
-                wait_ms = max(interval_ms, remaining_ms + 250)
+            player = self.video_view.player
+            if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                player.play()
+            if self.slideshow_video_mode == "finish":
+                # Wait for the full video to finish (videoFinished signal will advance).
+                # Only fall back to the interval timer if the media is already known to be invalid.
+                if (
+                    player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia
+                    or player.error() != QMediaPlayer.Error.NoError
+                ):
+                    self.slideshow_timer.start(interval_ms)
+                else:
+                    self.slideshow_timer.stop()
             else:
-                wait_ms = interval_ms
-            self.slideshow_timer.start(wait_ms)
+                self.slideshow_timer.start(interval_ms)
         else:
             self.slideshow_timer.start(interval_ms)
 

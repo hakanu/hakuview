@@ -11,6 +11,7 @@ from .image_ops import COMPRESSION_MODES
 from .theme import THEME_MODES
 
 WHEEL_ACTIONS = ("zoom", "navigate")
+SLIDESHOW_VIDEO_MODES = ("finish", "interval")
 MAX_RECENT_FOLDERS = 8
 
 
@@ -37,6 +38,7 @@ class AppSettings:
     compression_mode = _setting("edit/compression_mode", COMPRESSION_MODES[0][1], str, tuple(m for _, m in COMPRESSION_MODES))
     slideshow_interval = _setting("slideshow/interval", 3.0, float)
     slideshow_shuffle = _setting("slideshow/shuffle", False, bool)
+    slideshow_video_mode = _setting("slideshow/video_mode", "finish", str, SLIDESHOW_VIDEO_MODES)
     video_loop = _setting("video/loop", True, bool)
     video_volume = _setting("video/volume", 80, int)
     video_muted = _setting("video/muted", False, bool)

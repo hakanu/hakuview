@@ -67,10 +67,22 @@ class SettingsDialog(QDialog):
         self.spin_interval.setValue(app_settings.slideshow_interval)
         self.chk_shuffle = QCheckBox("Shuffle slideshow order", self)
         self.chk_shuffle.setChecked(app_settings.slideshow_shuffle)
+        self.combo_slideshow_video = self._combo(
+            (
+                ("finish", "Wait until video ends"),
+                ("interval", "Preview for slideshow interval"),
+            ),
+            app_settings.slideshow_video_mode,
+        )
         root.addWidget(
             self._group(
                 "Images && slideshow",
-                [("Compress preset", self.combo_compress), ("Slideshow interval", self.spin_interval), ("", self.chk_shuffle)],
+                [
+                    ("Compress preset", self.combo_compress),
+                    ("Slideshow interval", self.spin_interval),
+                    ("Videos in slideshow", self.combo_slideshow_video),
+                    ("", self.chk_shuffle),
+                ],
             )
         )
 
@@ -123,6 +135,7 @@ class SettingsDialog(QDialog):
         self._app.compression_mode = self.combo_compress.currentData()
         self._app.slideshow_interval = self.spin_interval.value()
         self._app.slideshow_shuffle = self.chk_shuffle.isChecked()
+        self._app.slideshow_video_mode = self.combo_slideshow_video.currentData()
         self._app.video_loop = self.chk_loop.isChecked()
         self._app.remember_session = self.chk_session.isChecked()
         self._updates.check_on_startup = self.chk_updates.isChecked()
