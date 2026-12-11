@@ -3387,6 +3387,184 @@ def test_video_scroll_volume_and_zoom_pan(tmp_path: Path, qtbot) -> None:
     win.close()
 
 
+def test_subtitles_parse_autoload_delay_and_cycle(tmp_path: Path, qtbot) -> None:
+    from hakuview.subtitles import active_cue_text, find_sidecar_subtitles, parse_subtitle_text
+
+    srt = (
+        "1\n"
+        "00:00:01,000 --> 00:00:03,500\n"
+        "<i>Hello</i> <b>world</b>!\n\n"
+        "2\n"
+        "00:00:05,000 --> 00:00:07,000\n"
+        "Second line\n"
+    )
+    cues = parse_subtitle_text(srt)
+    assert len(cues) == 2
+    assert cues[0].text == "Hello world!"
+    assert active_cue_text(cues, 2000) == "Hello world!"
+    assert active_cue_text(cues, 4000) == ""
+    # Delay +500ms shifts cue to 1500..4000
+    assert active_cue_text(cues, 3800, delay_ms=500) == "Hello world!"
+
+    vtt = "WEBVTT\n\n00:01.000 --> 00:02.500\nWebVTT cue\n"
+    assert parse_subtitle_text(vtt)[0].text == "WebVTT cue"
+
+    vid = tmp_path / "movie.mp4"
+    vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    sub_exact = tmp_path / "movie.srt"
+    sub_exact.write_text(srt, encoding="utf-8")
+    sub_en = tmp_path / "movie.en.vtt"
+    sub_en.write_text(vtt, encoding="utf-8")
+    assert find_sidecar_subtitles(vid) == [sub_exact, sub_en]
+
+    win = HakuViewWindow(initial_path=vid)
+    qtbot.addWidget(win)
+    vv = win.video_view
+    # Exact sidecar auto-loaded on open
+    assert vv._subtitle_mode == "sidecar"
+    assert vv._sidecar_path == sub_exact
+    vv._update_subtitle_overlay(2000)
+    assert vv._subtitle_label.text() == "Hello world!"
+    assert not vv._subtitle_label.isHidden()
+
+    # Delay adjustment
+    assert vv.adjust_subtitle_delay(500) == 500
+    assert "Subtitle delay: +500 ms" in vv._osd_label.text()
+
+    # Cycle: movie.srt -> movie.en.vtt -> Off -> movie.srt
+    assert vv.cycle_subtitle_track() == "movie.en.vtt"
+    assert vv._sidecar_path == sub_en
+    assert vv.cycle_subtitle_track() == "Off"
+    assert vv._subtitle_mode == "off"
+    assert vv._subtitle_label.isHidden()
+    win.close()
+
+
+def test_jump_to_time_hover_tooltip_and_remaining_time(tmp_path: Path, qtbot, monkeypatch) -> None:
+    from PySide6.QtWidgets import QInputDialog
+    from hakuview.subtitles import Chapter, parse_timestamp_ms
+
+    assert parse_timestamp_ms("90") == 90_000
+    assert parse_timestamp_ms("1:30") == 90_000
+    assert parse_timestamp_ms("01:02:03") == 3_723_000
+    assert parse_timestamp_ms("50%", duration_ms=120_000) == 60_000
+    assert parse_timestamp_ms("+30s", duration_ms=120_000, current_ms=20_000) == 50_000
+    assert parse_timestamp_ms("-15s", duration_ms=120_000, current_ms=10_000) == 0
+    assert parse_timestamp_ms("not-a-time") is None
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    win = HakuViewWindow(initial_path=vid)
+    qtbot.addWidget(win)
+    vv = win.video_view
+
+    # Hover label includes chapter title when inside a chapter
+    vv.seek_slider.chapters = [Chapter(start_ms=10_000, end_ms=40_000, title="Intro")]
+    assert vv.seek_slider.hover_label_for_ms(25_000) == "00:25 — Intro"
+    assert vv.seek_slider.hover_label_for_ms(5_000) == "00:05"
+
+    # Click-to-toggle remaining time
+    vv._refresh_time_label(30_000, 100_000)
+    assert vv.time_label.text() == "00:30 / 01:40"
+    vv.toggle_remaining_time()
+    vv._refresh_time_label(30_000, 100_000)
+    assert vv.time_label.text() == "-01:10 / 01:40"
+
+    # Jump to Timestamp dialog seeks player and shows OSD
+    seeks = []
+    monkeypatch.setattr(vv.player, "duration", lambda: 200_000)
+    monkeypatch.setattr(vv.player, "position", lambda: 10_000)
+    monkeypatch.setattr(vv.player, "setPosition", lambda ms: seeks.append(ms))
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("1:30", True))
+    assert win.show_jump_to_time_dialog() == 90_000
+    assert seeks == [90_000]
+    assert "01:30" in vv._osd_label.text()
+    win.close()
+
+
+def test_audio_only_files_and_network_stream_url(tmp_path: Path, qtbot) -> None:
+    from hakuview.folder_scanner import is_audio_file, is_playable_media
+
+    mp3 = tmp_path / "song.mp3"
+    mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00")
+    assert is_audio_file(mp3)
+    assert is_playable_media(mp3)
+
+    win = HakuViewWindow(initial_path=mp3)
+    qtbot.addWidget(win)
+    assert win.current_is_video
+    assert win.current_is_audio
+    assert win.lbl_dimensions.text() == "AUDIO"
+    assert win.video_view.video_stack.currentWidget() is win.video_view.audio_view
+    assert win.video_view.btn_whatsapp.isHidden()
+    assert win.video_view.btn_gif.isHidden()
+
+    # Open network stream URL
+    win.open_stream_url("http://127.0.0.1:9/live/stream.m3u8")
+    assert win.current_is_video
+    assert not win.current_is_audio
+    assert win._current_stream_url == "http://127.0.0.1:9/live/stream.m3u8"
+    assert win.lbl_dimensions.text() == "STREAM"
+    assert win.video_view.video_stack.currentWidget() is win.video_view.video_widget
+    win.close()
+
+
+def test_bookmarks_chapters_pip_always_on_top_and_fs_autohide(tmp_path: Path, qtbot, monkeypatch) -> None:
+    from hakuview.settings import AppSettings
+    from hakuview.subtitles import Chapter
+
+    vid = tmp_path / "movie.mkv"
+    vid.write_bytes(b"\x1a\x45\xdf\xa3")
+    win = HakuViewWindow(initial_path=vid)
+    qtbot.addWidget(win)
+    vv = win.video_view
+
+    # Add & persist bookmarks, jump across chapters + bookmarks
+    seeks = []
+    pos = [15_000]
+    monkeypatch.setattr(vv.player, "position", lambda: pos[0])
+    monkeypatch.setattr(vv.player, "setPosition", lambda ms: (pos.__setitem__(0, ms), seeks.append(ms)))
+
+    vv.chapters = [Chapter(start_ms=0, end_ms=30_000, title="Opening"), Chapter(start_ms=30_000, end_ms=90_000, title="Act 1")]
+    entry = vv.add_bookmark("Cool scene")
+    assert entry == {"ms": 15_000, "label": "Cool scene"}
+    assert AppSettings().get_bookmarks(str(vid)) == [{"ms": 15_000, "label": "Cool scene"}]
+
+    # Next marker from 15s -> Chapter 2 at 30s
+    assert vv.jump_marker(+1) == 30_000
+    # Prev marker from 30s -> Bookmark at 15s
+    assert vv.jump_marker(-1) == 15_000
+    vv.remove_bookmark(0)
+    assert AppSettings().get_bookmarks(str(vid)) == []
+
+    # Always on Top & Minimal / PiP Mode + Esc restore
+    assert win.toggle_always_on_top(True) is True
+    assert bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    assert win.toggle_always_on_top(False) is False
+
+    assert win.toggle_minimal_mode(True) is True
+    assert win.top_bar.isHidden()
+    assert win.status.isHidden()
+    assert vv.controls_bar.isHidden()
+    win._on_escape()
+    assert not win._minimal_mode
+    assert not win.top_bar.isHidden()
+    assert not vv.controls_bar.isHidden()
+
+    # Fullscreen auto-hide & reveal
+    monkeypatch.setattr(win, "isFullScreen", lambda: True)
+    win._on_fs_idle_timeout()
+    assert win._fs_ui_hidden
+    assert vv.controls_bar.isHidden()
+    assert win.fs_overlay.isHidden()
+    win._reveal_fullscreen_ui()
+    assert not win._fs_ui_hidden
+    assert not vv.controls_bar.isHidden()
+    assert not win.fs_overlay.isHidden()
+    win.close()
+
+
+
 
 
 

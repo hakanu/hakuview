@@ -19,7 +19,11 @@ VIDEO_EXTENSIONS = frozenset({
     ".wmv", ".flv", ".mpg", ".mpeg", ".3gp", ".ts", ".ogv",
 })
 
-SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+AUDIO_EXTENSIONS = frozenset({
+    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".wma",
+})
+
+SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 _NATURAL_SORT_RE = re.compile(r"(\d+)")
 
@@ -60,6 +64,15 @@ def is_image_file(path: Path | str) -> bool:
 
 def is_video_file(path: Path | str) -> bool:
     return Path(path).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def is_audio_file(path: Path | str) -> bool:
+    return Path(path).suffix.lower() in AUDIO_EXTENSIONS
+
+
+def is_playable_media(path: Path | str) -> bool:
+    ext = Path(path).suffix.lower()
+    return ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS
 
 
 def is_supported_media(path: Path | str) -> bool:

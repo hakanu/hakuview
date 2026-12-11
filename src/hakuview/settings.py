@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+import json
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import QByteArray, QSettings
 
@@ -68,6 +69,43 @@ class AppSettings:
     @window_geometry.setter
     def window_geometry(self, value: QByteArray) -> None:
         self._s.setValue("session/geometry", value)
+
+    def get_bookmarks(self, media_key: str) -> List[Dict[str, object]]:
+        """Return saved bookmarks ``[{"ms": int, "label": str}, ...]`` for a media file/URL."""
+        all_bm = self._load_all_bookmarks()
+        raw = all_bm.get(media_key, [])
+        result: List[Dict[str, object]] = []
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("ms"), (int, float)):
+                result.append({"ms": int(item["ms"]), "label": str(item.get("label") or "")})
+        result.sort(key=lambda b: int(b["ms"]))
+        return result
+
+    def set_bookmarks(self, media_key: str, bookmarks: List[Dict[str, object]]) -> None:
+        all_bm = self._load_all_bookmarks()
+        cleaned = sorted(
+            [{"ms": int(b["ms"]), "label": str(b.get("label") or "")} for b in bookmarks],
+            key=lambda b: b["ms"],
+        )
+        if cleaned:
+            all_bm[media_key] = cleaned
+            # Keep QSettings compact: retain most recent 200 media keys
+            if len(all_bm) > 200:
+                keys = list(all_bm.keys())[-200:]
+                all_bm = {k: all_bm[k] for k in keys}
+        else:
+            all_bm.pop(media_key, None)
+        self._s.setValue("video/bookmarks", json.dumps(all_bm))
+
+    def _load_all_bookmarks(self) -> Dict[str, List[Dict[str, object]]]:
+        raw = self._s.value("video/bookmarks", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(str(raw))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
     def sync(self) -> None:
         self._s.sync()

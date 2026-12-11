@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, QSizeF, QThread, QThreadPool, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -30,6 +33,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyleOptionSlider,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +41,14 @@ from PySide6.QtWidgets import (
 
 from .image_ops import _next_variant_path, apply_color_lut, color_lut, color_lut_params
 from .proc import no_window
+from .subtitles import (
+    Chapter,
+    SubtitleCue,
+    active_cue_text,
+    find_sidecar_subtitles,
+    parse_subtitle_file,
+    probe_video_chapters,
+)
 
 
 PLAYBACK_SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
@@ -1160,18 +1172,47 @@ class ClickableSlider(QSlider):
 
 
 class TrimSeekSlider(ClickableSlider):
-    """QSlider that renders In/Out trim markers and highlights the selected cut range."""
+    """QSlider that renders In/Out trim markers, chapter/bookmark ticks, and hover time tooltips."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setMouseTracking(True)
         self.trim_in_pos: Optional[int] = None
         self.trim_out_pos: Optional[int] = None
+        self.chapters: List[Chapter] = []
+        self.bookmarks: List[Dict[str, object]] = []
+
+    def value_at_x(self, x: float) -> int:
+        style = self.style()
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        hr = style.subControlRect(QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self)
+        half_hw = hr.width() // 2
+        span = max(1, self.width() - hr.width())
+        val = style.sliderValueFromPosition(
+            self.minimum(), self.maximum(), int(x) - half_hw, span, self.invertedAppearance()
+        )
+        return max(self.minimum(), min(self.maximum(), val))
+
+    def hover_label_for_ms(self, pos_ms: int) -> str:
+        label = _format_ms(pos_ms)
+        for ch in self.chapters:
+            if ch.start_ms <= pos_ms <= max(ch.end_ms, ch.start_ms):
+                return f"{label} — {ch.title}"
+        return label
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self.maximum() > self.minimum():
+            pos_ms = self.value_at_x(event.position().x())
+            QToolTip.showText(event.globalPosition().toPoint(), self.hover_label_for_ms(pos_ms), self)
+        super().mouseMoveEvent(event)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         if self.maximum() <= self.minimum():
             return
-        if self.trim_in_pos is None and self.trim_out_pos is None:
+        has_trim = self.trim_in_pos is not None or self.trim_out_pos is not None
+        if not has_trim and not self.chapters and not self.bookmarks:
             return
 
         opt = QStyleOptionSlider()
@@ -1188,37 +1229,73 @@ class TrimSeekSlider(ClickableSlider):
         if val_range <= 0:
             return
 
-        in_val = self.trim_in_pos if self.trim_in_pos is not None else min_val
-        out_val = self.trim_out_pos if self.trim_out_pos is not None else max_val
-
-        in_x = groove.x() + int((in_val - min_val) / val_range * groove.width())
-        out_x = groove.x() + int((out_val - min_val) / val_range * groove.width())
-
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Highlight span between In and Out
-        if in_x < out_x:
-            highlight_rect = QRect(in_x, groove.y(), out_x - in_x, groove.height())
-            painter.fillRect(highlight_rect, QColor(2, 132, 199, 140))
+        # Subtle chapter ticks (warm amber)
+        if self.chapters:
+            painter.setPen(QPen(QColor(251, 191, 36, 200), 1.5))
+            for ch in self.chapters:
+                if min_val < ch.start_ms < max_val:
+                    cx = groove.x() + int((ch.start_ms - min_val) / val_range * groove.width())
+                    painter.drawLine(cx, groove.y() - 2, cx, groove.y() + groove.height() + 2)
 
-        # Draw In marker tick (cyan left bracket)
-        if self.trim_in_pos is not None:
-            pen = QPen(QColor(56, 189, 248), 2)
-            painter.setPen(pen)
-            painter.drawLine(in_x, groove.y() - 3, in_x, groove.y() + groove.height() + 3)
-            painter.drawLine(in_x, groove.y() - 3, in_x + 3, groove.y() - 3)
-            painter.drawLine(in_x, groove.y() + groove.height() + 3, in_x + 3, groove.y() + groove.height() + 3)
+        # Bookmark ticks (emerald)
+        if self.bookmarks:
+            painter.setPen(QPen(QColor(52, 211, 153, 235), 2))
+            for bm in self.bookmarks:
+                bm_ms = int(bm.get("ms", 0))
+                if min_val <= bm_ms <= max_val:
+                    bx = groove.x() + int((bm_ms - min_val) / val_range * groove.width())
+                    painter.drawLine(bx, groove.y() - 4, bx, groove.y() + groove.height() + 4)
 
-        # Draw Out marker tick (cyan right bracket)
-        if self.trim_out_pos is not None:
-            pen = QPen(QColor(56, 189, 248), 2)
-            painter.setPen(pen)
-            painter.drawLine(out_x, groove.y() - 3, out_x, groove.y() + groove.height() + 3)
-            painter.drawLine(out_x, groove.y() - 3, out_x - 3, groove.y() - 3)
-            painter.drawLine(out_x, groove.y() + groove.height() + 3, out_x - 3, groove.y() + groove.height() + 3)
+        if has_trim:
+            in_val = self.trim_in_pos if self.trim_in_pos is not None else min_val
+            out_val = self.trim_out_pos if self.trim_out_pos is not None else max_val
+
+            in_x = groove.x() + int((in_val - min_val) / val_range * groove.width())
+            out_x = groove.x() + int((out_val - min_val) / val_range * groove.width())
+
+            # Highlight span between In and Out
+            if in_x < out_x:
+                highlight_rect = QRect(in_x, groove.y(), out_x - in_x, groove.height())
+                painter.fillRect(highlight_rect, QColor(2, 132, 199, 140))
+
+            # Draw In marker tick (cyan left bracket)
+            if self.trim_in_pos is not None:
+                pen = QPen(QColor(56, 189, 248), 2)
+                painter.setPen(pen)
+                painter.drawLine(in_x, groove.y() - 3, in_x, groove.y() + groove.height() + 3)
+                painter.drawLine(in_x, groove.y() - 3, in_x + 3, groove.y() - 3)
+                painter.drawLine(in_x, groove.y() + groove.height() + 3, in_x + 3, groove.y() + groove.height() + 3)
+
+            # Draw Out marker tick (cyan right bracket)
+            if self.trim_out_pos is not None:
+                pen = QPen(QColor(56, 189, 248), 2)
+                painter.setPen(pen)
+                painter.drawLine(out_x, groove.y() - 3, out_x, groove.y() + groove.height() + 3)
+                painter.drawLine(out_x, groove.y() - 3, out_x - 3, groove.y() - 3)
+                painter.drawLine(out_x, groove.y() + groove.height() + 3, out_x - 3, groove.y() + groove.height() + 3)
 
         painter.end()
+
+
+class ClickableTimeLabel(QLabel):
+    """Time readout label that toggles elapsed vs. remaining time when clicked."""
+
+    clicked = Signal()
+
+    def __init__(self, text: str = "00:00 / 00:00", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to toggle elapsed / remaining time")
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class _ClickToPlayMixin:
@@ -1496,8 +1573,61 @@ class AdjustedVideoView(_ClickToPlayMixin, QWidget):
         painter.end()
 
 
+class AudioNowPlayingView(_ClickToPlayMixin, QWidget):
+    """Minimal, clean audio-only stage shown when playing .mp3/.flac/.wav/.m4a/.ogg files."""
+
+    clicked = Signal()
+    doubleClicked = Signal()
+    wheelScrolled = Signal(int, bool, QPointF)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._init_click_timer()
+        self.setObjectName("audioStage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("#audioStage { background-color: #111318; }")
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(10)
+
+        self.icon_label = QLabel("🎵", self)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_label.setStyleSheet("font-size: 64px; color: #38bdf8; background: transparent;")
+        layout.addWidget(self.icon_label)
+
+        self.title_label = QLabel("", self)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_label.setWordWrap(True)
+        self.title_label.setStyleSheet("font-size: 20px; font-weight: 600; color: #f1f5f9; background: transparent;")
+        layout.addWidget(self.title_label)
+
+        self.subtitle_label = QLabel("", self)
+        self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setStyleSheet("font-size: 13px; color: #94a3b8; background: transparent;")
+        layout.addWidget(self.subtitle_label)
+
+    def set_track_info(self, title: str, subtitle: str = "") -> None:
+        self.title_label.setText(title)
+        self.subtitle_label.setText(subtitle)
+        self.subtitle_label.setVisible(bool(subtitle))
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.wheelScrolled.emit(delta, ctrl, event.position())
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _ChapterProbeSignals(QObject):
+    probed = Signal(str, object)  # (path_str, list[Chapter])
+
+
 class VideoPlayerWidget(QWidget):
-    """Embedded video player with transport controls, AV1 compatibility banner, and transcode tool."""
+    """Embedded video/audio player with transport controls, subtitles, chapters, bookmarks, and transcode tools."""
 
     videoFinished = Signal()
     doubleClicked = Signal()
@@ -1525,6 +1655,7 @@ class VideoPlayerWidget(QWidget):
     screencapRequested = Signal()
     zoomChanged = Signal(float)
     volumeStepped = Signal(int, bool)  # (volume 0..100, muted)
+    bookmarksChanged = Signal(str, list)  # (media_key, list[dict])
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1534,9 +1665,19 @@ class VideoPlayerWidget(QWidget):
         self.ab_loop: bool = False  # loop strictly between [trim_in_ms, trim_out_ms]
         self._slider_dragging: bool = False
         self._color_active: bool = False
+        self._is_audio_only: bool = False
+        self._show_remaining_time: bool = False
         self._vol_wheel_accum: int = 0
         self.trim_in_ms: Optional[int] = None
         self.trim_out_ms: Optional[int] = None
+        self._current_url: Optional[str] = None
+        self._sidecar_files: List[Path] = []
+        self._sidecar_path: Optional[Path] = None
+        self._sidecar_cues: List[SubtitleCue] = []
+        self._subtitle_mode: str = "off"  # "off" | "sidecar" | "embedded"
+        self._subtitle_delay_ms: int = 0
+        self.chapters: List[Chapter] = []
+        self.bookmarks: List[Dict[str, object]] = []
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -1555,10 +1696,40 @@ class VideoPlayerWidget(QWidget):
         self.adjusted_view.doubleClicked.connect(self.doubleClicked.emit)
         self.adjusted_view.wheelScrolled.connect(self._on_video_wheel)
 
+        self.audio_view = AudioNowPlayingView(self)
+        self.audio_view.clicked.connect(self.toggle_play_pause)
+        self.audio_view.doubleClicked.connect(self.doubleClicked.emit)
+        self.audio_view.wheelScrolled.connect(self._on_video_wheel)
+
         # Normal playback uses the GPU-backed QVideoWidget; color adjustments switch to AdjustedVideoView.
         self.video_stack = QStackedWidget(self)
         self.video_stack.addWidget(self.video_widget)
         self.video_stack.addWidget(self.adjusted_view)
+        self.video_stack.addWidget(self.audio_view)
+
+        # Floating translucent OSD pill (top-right of video viewport)
+        self._osd_label = QLabel("", self.video_stack)
+        self._osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._osd_label.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 205); color: #f8fafc; "
+            "border: 1px solid rgba(148, 163, 184, 90); border-radius: 8px; "
+            "padding: 6px 12px; font-size: 13px; font-weight: 600;"
+        )
+        self._osd_label.hide()
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setSingleShot(True)
+        self._osd_timer.timeout.connect(self._osd_label.hide)
+
+        # Floating sidecar subtitle overlay (bottom-center of video viewport)
+        self._subtitle_label = QLabel("", self.video_stack)
+        self._subtitle_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._subtitle_label.setWordWrap(True)
+        self._subtitle_label.setStyleSheet(
+            "background-color: rgba(0, 0, 0, 185); color: #ffffff; "
+            "border-radius: 6px; padding: 6px 14px; font-size: 18px; font-weight: 600;"
+        )
+        self._subtitle_label.hide()
 
         # Transport bar
         self.controls_bar = QWidget(self)
@@ -1574,7 +1745,8 @@ class VideoPlayerWidget(QWidget):
         self.play_btn.clicked.connect(self.toggle_play_pause)
         bar_layout.addWidget(self.play_btn)
 
-        self.time_label = QLabel("00:00 / 00:00")
+        self.time_label = ClickableTimeLabel("00:00 / 00:00", self)
+        self.time_label.clicked.connect(self.toggle_remaining_time)
         bar_layout.addWidget(self.time_label)
 
         self.seek_slider = TrimSeekSlider(self)
@@ -1676,6 +1848,20 @@ class VideoPlayerWidget(QWidget):
         self.speed_combo.currentIndexChanged.connect(self._on_speed_changed)
         bar_layout.addWidget(self.speed_combo)
 
+        self.btn_tracks = QPushButton("💬")
+        self.btn_tracks.setToolTip("Subtitles & Audio Tracks (Shift+V / Shift+U)")
+        self.btn_tracks.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_tracks.setFixedWidth(30)
+        self.btn_tracks.clicked.connect(self.show_tracks_menu)
+        bar_layout.addWidget(self.btn_tracks)
+
+        self.btn_bookmarks = QPushButton("🔖")
+        self.btn_bookmarks.setToolTip("Chapters & Bookmarks (Ctrl+B)")
+        self.btn_bookmarks.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_bookmarks.setFixedWidth(30)
+        self.btn_bookmarks.clicked.connect(self.show_bookmarks_menu)
+        bar_layout.addWidget(self.btn_bookmarks)
+
         self.btn_info = QPushButton("ℹ")
         self.btn_info.setToolTip("Media Inspector: Bitrate, Codec, Compression & Tech Specs (Ctrl+I)")
         self.btn_info.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1704,6 +1890,8 @@ class VideoPlayerWidget(QWidget):
         self._finished_emitted: bool = False
         self._codec_probe = _CodecProbeSignals(self)
         self._codec_probe.detected.connect(self._on_codec_detected)
+        self._chapter_probe = _ChapterProbeSignals(self)
+        self._chapter_probe.probed.connect(self._on_chapters_probed)
 
         # Background job progress strip (shown above transport controls while FFmpeg is working)
         self.job_bar = QWidget(self)
@@ -1743,28 +1931,474 @@ class VideoPlayerWidget(QWidget):
         self.player.playbackStateChanged.connect(self._on_state_changed)
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
         self.player.errorOccurred.connect(self._on_player_error)
+        self.player.metaDataChanged.connect(self._on_metadata_changed)
 
-    def load_video(self, path: Path, slideshow_active: bool = False) -> None:
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_overlays()
+
+    def _position_overlays(self) -> None:
+        w = self.video_stack.width()
+        h = self.video_stack.height()
+        if w <= 0 or h <= 0:
+            return
+        if self._osd_label.isVisible():
+            self._osd_label.adjustSize()
+            self._osd_label.move(max(12, w - self._osd_label.width() - 16), 16)
+            self._osd_label.raise_()
+        if self._subtitle_label.isVisible():
+            max_w = max(120, int(w * 0.86))
+            self._subtitle_label.setMaximumWidth(max_w)
+            self._subtitle_label.adjustSize()
+            sub_x = max(12, (w - self._subtitle_label.width()) // 2)
+            sub_y = max(12, h - self._subtitle_label.height() - 24)
+            self._subtitle_label.move(sub_x, sub_y)
+            self._subtitle_label.raise_()
+
+    def show_osd(self, text: str, duration_ms: int = 1500) -> None:
+        """Show a brief translucent HUD badge in the top-right corner of the video stage."""
+        if not text:
+            self._osd_label.hide()
+            return
+        self._osd_label.setText(text)
+        self._osd_label.show()
+        self._position_overlays()
+        self._osd_timer.start(max(300, int(duration_ms)))
+
+    @property
+    def media_key(self) -> str:
+        if self._current_path is not None:
+            return str(self._current_path)
+        return self._current_url or ""
+
+    def _set_audio_only_ui(self, is_audio: bool) -> None:
+        self._is_audio_only = is_audio
+        for btn in (self.btn_whatsapp, self.btn_gif, self.btn_resize, self.btn_screencap):
+            btn.setVisible(not is_audio)
+
+    def load_video(
+        self,
+        path: Path,
+        slideshow_active: bool = False,
+        *,
+        is_audio: bool = False,
+        bookmarks: Optional[List[Dict[str, object]]] = None,
+    ) -> None:
         self._current_path = path
+        self._current_url = None
         self._in_slideshow = slideshow_active
         self._finished_emitted = False
+        self._set_audio_only_ui(is_audio)
         self.clear_trim()
         self.set_color_scaling(0, 0)
         self.reset_zoom()
         self._vol_wheel_accum = 0
         self.banner.setVisible(False)
+        self._osd_label.hide()
+
+        # Reset chapters & bookmarks
+        self.chapters = []
+        self.seek_slider.chapters = []
+        self.bookmarks = list(bookmarks or [])
+        self.seek_slider.bookmarks = list(self.bookmarks)
+        self.seek_slider.update()
+
+        # Reset and auto-load sidecar subtitles for videos
+        self._sidecar_files = [] if is_audio else find_sidecar_subtitles(path)
+        self._sidecar_path = None
+        self._sidecar_cues = []
+        self._subtitle_mode = "off"
+        self._subtitle_delay_ms = 0
+        self._subtitle_label.hide()
+        if self._sidecar_files:
+            self.load_subtitle_file(self._sidecar_files[0], announce=False)
+
+        if is_audio:
+            self.audio_view.set_track_info(path.stem, path.suffix.upper().lstrip("."))
+            self.video_stack.setCurrentWidget(self.audio_view)
+        else:
+            self.video_stack.setCurrentWidget(self.video_widget)
+            self.player.setVideoOutput(self.video_widget)
 
         # Probe for AV1 streams off the UI thread (ffprobe can take a second or more);
         # the banner is shown when the result arrives, if this file is still current.
-        if path.suffix.lower() in (".webm", ".mkv"):
+        if not is_audio and path.suffix.lower() in (".webm", ".mkv"):
             probe = self._codec_probe
             QThreadPool.globalInstance().start(
                 lambda: probe.detected.emit(str(path), detect_video_codec(path) or "")
             )
 
+        # Probe embedded chapters off the UI thread for containers that support chapters.
+        if path.suffix.lower() in (".mkv", ".mp4", ".m4v", ".mov", ".m4a", ".webm"):
+            cprobe = self._chapter_probe
+            QThreadPool.globalInstance().start(
+                lambda: cprobe.probed.emit(str(path), probe_video_chapters(path))
+            )
+
         self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
+
+    def load_url(
+        self,
+        url: str,
+        slideshow_active: bool = False,
+        *,
+        bookmarks: Optional[List[Dict[str, object]]] = None,
+    ) -> None:
+        """Play a network video/audio stream URL directly via QtMultimedia."""
+        self._current_path = None
+        self._current_url = url
+        self._in_slideshow = slideshow_active
+        self._finished_emitted = False
+        self._set_audio_only_ui(False)
+        self.clear_trim()
+        self.set_color_scaling(0, 0)
+        self.reset_zoom()
+        self._vol_wheel_accum = 0
+        self.banner.setVisible(False)
+        self._osd_label.hide()
+        self._sidecar_files = []
+        self._sidecar_path = None
+        self._sidecar_cues = []
+        self._subtitle_mode = "off"
+        self._subtitle_delay_ms = 0
+        self._subtitle_label.hide()
+        self.chapters = []
+        self.seek_slider.chapters = []
+        self.bookmarks = list(bookmarks or [])
+        self.seek_slider.bookmarks = list(self.bookmarks)
+        self.seek_slider.update()
+        self.video_stack.setCurrentWidget(self.video_widget)
+        self.player.setVideoOutput(self.video_widget)
+        self.player.stop()
+        self.player.setSource(QUrl(url))
+        self.player.play()
+        self.show_osd("🌐 Loading stream...", 2000)
+
+    def _on_metadata_changed(self) -> None:
+        if not self._is_audio_only:
+            return
+        meta = self.player.metaData()
+        title = meta.stringValue(QMediaMetaData.Key.Title) or (self._current_path.stem if self._current_path else "")
+        artist = meta.stringValue(QMediaMetaData.Key.ContributingArtist) or meta.stringValue(QMediaMetaData.Key.AlbumArtist)
+        album = meta.stringValue(QMediaMetaData.Key.AlbumTitle)
+        parts = [p for p in (artist, album) if p]
+        if not parts and self._current_path is not None:
+            parts = [self._current_path.suffix.upper().lstrip(".")]
+        self.audio_view.set_track_info(title, " — ".join(parts))
+
+    def _on_chapters_probed(self, path_str: str, chapters: object) -> None:
+        if self._current_path is None or str(self._current_path) != path_str:
+            return
+        self.chapters = list(chapters) if isinstance(chapters, list) else []
+        self.seek_slider.chapters = list(self.chapters)
+        self.seek_slider.update()
+
+    # ------------------------------------------------------------------
+    # Subtitles, Audio Tracks, Chapters & Bookmarks
+    # ------------------------------------------------------------------
+
+    def load_subtitle_file(self, path: Path, *, announce: bool = True) -> bool:
+        cues = parse_subtitle_file(path)
+        if not cues:
+            if announce:
+                self.show_osd(f"💬 No subtitles found in {path.name}", 2000)
+            return False
+        if path not in self._sidecar_files:
+            self._sidecar_files.append(path)
+        self._sidecar_path = path
+        self._sidecar_cues = cues
+        self._subtitle_mode = "sidecar"
+        try:
+            self.player.setActiveSubtitleTrack(-1)
+        except Exception:
+            pass
+        self._update_subtitle_overlay(self.player.position())
+        if announce:
+            self.show_osd(f"💬 Subtitles: {path.name}", 1800)
+        return True
+
+    def disable_subtitles(self, *, announce: bool = True) -> None:
+        self._subtitle_mode = "off"
+        self._subtitle_label.hide()
+        try:
+            self.player.setActiveSubtitleTrack(-1)
+        except Exception:
+            pass
+        if announce:
+            self.show_osd("💬 Subtitles: Off", 1500)
+
+    def embedded_subtitle_tracks(self) -> List[Tuple[int, str]]:
+        tracks: List[Tuple[int, str]] = []
+        try:
+            for idx, meta in enumerate(self.player.subtitleTracks()):
+                lang = meta.stringValue(QMediaMetaData.Key.Language)
+                title = meta.stringValue(QMediaMetaData.Key.Title)
+                label = " — ".join(p for p in (title, lang) if p) or f"Track {idx + 1}"
+                tracks.append((idx, label))
+        except Exception:
+            pass
+        return tracks
+
+    def set_embedded_subtitle_track(self, index: int, *, announce: bool = True) -> None:
+        self._subtitle_mode = "embedded"
+        self._subtitle_label.hide()
+        try:
+            self.player.setActiveSubtitleTrack(index)
+        except Exception:
+            pass
+        if announce:
+            tracks = dict(self.embedded_subtitle_tracks())
+            self.show_osd(f"💬 Subtitles: {tracks.get(index, f'Track {index + 1}')}", 1800)
+
+    def cycle_subtitle_track(self) -> str:
+        """Cycle through Off → sidecar files → embedded subtitle tracks → Off."""
+        options: List[Tuple[str, object, str]] = [("off", None, "Off")]
+        for p in self._sidecar_files:
+            options.append(("sidecar", p, p.name))
+        for idx, label in self.embedded_subtitle_tracks():
+            options.append(("embedded", idx, label))
+        if len(options) <= 1:
+            self.show_osd("💬 No subtitle tracks", 1500)
+            return "Off"
+        cur_idx = 0
+        for i, (kind, val, _label) in enumerate(options):
+            if kind == self._subtitle_mode:
+                if kind == "off":
+                    cur_idx = i
+                    break
+                if kind == "sidecar" and val == self._sidecar_path:
+                    cur_idx = i
+                    break
+                if kind == "embedded" and val == self.player.activeSubtitleTrack():
+                    cur_idx = i
+                    break
+        next_kind, next_val, next_label = options[(cur_idx + 1) % len(options)]
+        if next_kind == "off":
+            self.disable_subtitles(announce=True)
+        elif next_kind == "sidecar":
+            self.load_subtitle_file(next_val, announce=True)
+        else:
+            self.set_embedded_subtitle_track(int(next_val), announce=True)
+        return next_label
+
+    def adjust_subtitle_delay(self, delta_ms: int) -> int:
+        self._subtitle_delay_ms += int(delta_ms)
+        if self._subtitle_mode == "sidecar":
+            self._update_subtitle_overlay(self.player.position())
+        sign = "+" if self._subtitle_delay_ms > 0 else ""
+        self.show_osd(f"💬 Subtitle delay: {sign}{self._subtitle_delay_ms} ms", 1600)
+        return self._subtitle_delay_ms
+
+    def _update_subtitle_overlay(self, pos_ms: int) -> None:
+        if self._subtitle_mode != "sidecar" or not self._sidecar_cues:
+            if self._subtitle_label.isVisible():
+                self._subtitle_label.hide()
+            return
+        text = active_cue_text(self._sidecar_cues, pos_ms, self._subtitle_delay_ms)
+        if text:
+            if self._subtitle_label.text() != text or not self._subtitle_label.isVisible():
+                self._subtitle_label.setText(text)
+                self._subtitle_label.show()
+                self._position_overlays()
+        elif self._subtitle_label.isVisible():
+            self._subtitle_label.hide()
+
+    def audio_tracks(self) -> List[Tuple[int, str]]:
+        tracks: List[Tuple[int, str]] = []
+        try:
+            for idx, meta in enumerate(self.player.audioTracks()):
+                lang = meta.stringValue(QMediaMetaData.Key.Language)
+                title = meta.stringValue(QMediaMetaData.Key.Title)
+                codec = meta.stringValue(QMediaMetaData.Key.AudioCodec)
+                label = " — ".join(p for p in (title, lang, codec) if p) or f"Track {idx + 1}"
+                tracks.append((idx, label))
+        except Exception:
+            pass
+        return tracks
+
+    def set_audio_track(self, index: int, *, announce: bool = True) -> None:
+        try:
+            self.player.setActiveAudioTrack(index)
+        except Exception:
+            pass
+        if announce:
+            tracks = dict(self.audio_tracks())
+            self.show_osd(f"🔊 Audio: {tracks.get(index, f'Track {index + 1}')}", 1800)
+
+    def cycle_audio_track(self) -> Optional[int]:
+        tracks = self.audio_tracks()
+        if len(tracks) <= 1:
+            self.show_osd("🔊 Only 1 audio track", 1500)
+            return None
+        cur = self.player.activeAudioTrack()
+        next_idx = (cur + 1) % len(tracks) if cur >= 0 else 0
+        self.set_audio_track(next_idx, announce=True)
+        return next_idx
+
+    def open_subtitle_file_dialog(self) -> None:
+        start_dir = str(self._current_path.parent) if self._current_path is not None else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Subtitle File",
+            start_dir,
+            "Subtitle Files (*.srt *.vtt);;All Files (*)",
+        )
+        if chosen:
+            self.load_subtitle_file(Path(chosen), announce=True)
+
+    def show_tracks_menu(self) -> None:
+        menu = QMenu(self)
+        sub_menu = menu.addMenu("💬 Subtitles")
+        off_act = sub_menu.addAction("Off", lambda: self.disable_subtitles(announce=True))
+        off_act.setCheckable(True)
+        off_act.setChecked(self._subtitle_mode == "off")
+        for p in self._sidecar_files:
+            act = sub_menu.addAction(p.name, lambda path=p: self.load_subtitle_file(path, announce=True))
+            act.setCheckable(True)
+            act.setChecked(self._subtitle_mode == "sidecar" and self._sidecar_path == p)
+        emb_subs = self.embedded_subtitle_tracks()
+        cur_emb = self.player.activeSubtitleTrack()
+        for idx, label in emb_subs:
+            act = sub_menu.addAction(f"Embedded: {label}", lambda i=idx: self.set_embedded_subtitle_track(i))
+            act.setCheckable(True)
+            act.setChecked(self._subtitle_mode == "embedded" and cur_emb == idx)
+        sub_menu.addSeparator()
+        sub_menu.addAction("📂 Load Subtitle File (.srt / .vtt)...", self.open_subtitle_file_dialog)
+        sub_menu.addAction("⏪ Delay -100 ms (Alt+G)", lambda: self.adjust_subtitle_delay(-100))
+        sub_menu.addAction("⏩ Delay +100 ms (Alt+H)", lambda: self.adjust_subtitle_delay(100))
+        if self._subtitle_delay_ms != 0:
+            sub_menu.addAction(
+                f"Reset Delay ({self._subtitle_delay_ms:+d} ms)",
+                lambda: self.adjust_subtitle_delay(-self._subtitle_delay_ms),
+            )
+
+        audio_menu = menu.addMenu("🔊 Audio Track")
+        a_tracks = self.audio_tracks()
+        if not a_tracks:
+            none_act = audio_menu.addAction("Default Audio Track")
+            none_act.setEnabled(False)
+        else:
+            cur_a = self.player.activeAudioTrack()
+            for idx, label in a_tracks:
+                act = audio_menu.addAction(label, lambda i=idx: self.set_audio_track(i))
+                act.setCheckable(True)
+                act.setChecked(cur_a == idx)
+
+        menu.exec(self.btn_tracks.mapToGlobal(self.btn_tracks.rect().topLeft()))
+
+    def add_bookmark(self, label: Optional[str] = None) -> Dict[str, object]:
+        pos = max(0, int(self.player.position()))
+        bm_label = (label or "").strip() or f"Bookmark {_format_ms(pos)}"
+        entry: Dict[str, object] = {"ms": pos, "label": bm_label}
+        self.bookmarks.append(entry)
+        self.bookmarks.sort(key=lambda b: int(b["ms"]))
+        self.seek_slider.bookmarks = list(self.bookmarks)
+        self.seek_slider.update()
+        if self.media_key:
+            self.bookmarksChanged.emit(self.media_key, list(self.bookmarks))
+        self.show_osd(f"🔖 Saved: {bm_label}", 1600)
+        return entry
+
+    def remove_bookmark(self, index: int) -> None:
+        if 0 <= index < len(self.bookmarks):
+            removed = self.bookmarks.pop(index)
+            self.seek_slider.bookmarks = list(self.bookmarks)
+            self.seek_slider.update()
+            if self.media_key:
+                self.bookmarksChanged.emit(self.media_key, list(self.bookmarks))
+            self.show_osd(f"🗑 Removed: {removed.get('label', 'Bookmark')}", 1500)
+
+    def jump_marker(self, direction: int) -> Optional[int]:
+        """Jump to the next (+1) or previous (-1) chapter or bookmark."""
+        markers: List[Tuple[int, str]] = []
+        for ch in self.chapters:
+            markers.append((ch.start_ms, f"📑 {ch.title}"))
+        for bm in self.bookmarks:
+            markers.append((int(bm["ms"]), f"🔖 {bm.get('label') or _format_ms(int(bm['ms']))}"))
+        markers.sort(key=lambda m: m[0])
+        if not markers:
+            self.show_osd("🔖 No chapters or bookmarks", 1500)
+            return None
+        pos = self.player.position()
+        target: Optional[Tuple[int, str]] = None
+        if direction > 0:
+            for ms, title in markers:
+                if ms > pos + 500:
+                    target = (ms, title)
+                    break
+        else:
+            for ms, title in reversed(markers):
+                if ms < pos - 1500:
+                    target = (ms, title)
+                    break
+            if target is None:
+                target = markers[0]
+        if target is None:
+            return None
+        self.player.setPosition(target[0])
+        self.show_osd(f"{target[1]} ({_format_ms(target[0])})", 1800)
+        return target[0]
+
+    def show_bookmarks_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("➕ Add Bookmark at Current Time (Ctrl+B)", self.add_bookmark)
+        menu.addAction("✏️ Add Named Bookmark...", self._prompt_named_bookmark)
+        if self.chapters:
+            menu.addSeparator()
+            ch_header = menu.addAction(f"Chapters ({len(self.chapters)})")
+            ch_header.setEnabled(False)
+            for ch in self.chapters:
+                menu.addAction(
+                    f"📑 {_format_ms(ch.start_ms)} — {ch.title}",
+                    lambda ms=ch.start_ms, title=ch.title: (
+                        self.player.setPosition(ms),
+                        self.show_osd(f"📑 {title}", 1600),
+                    ),
+                )
+        if self.bookmarks:
+            menu.addSeparator()
+            bm_header = menu.addAction(f"Bookmarks ({len(self.bookmarks)})")
+            bm_header.setEnabled(False)
+            for idx, bm in enumerate(self.bookmarks):
+                ms = int(bm["ms"])
+                label = str(bm.get("label") or _format_ms(ms))
+                menu.addAction(
+                    f"🔖 {_format_ms(ms)} — {label}",
+                    lambda m=ms, lbl=label: (
+                        self.player.setPosition(m),
+                        self.show_osd(f"🔖 {lbl}", 1600),
+                    ),
+                )
+            rem_menu = menu.addMenu("🗑 Remove Bookmark")
+            for idx, bm in enumerate(self.bookmarks):
+                ms = int(bm["ms"])
+                label = str(bm.get("label") or _format_ms(ms))
+                rem_menu.addAction(f"{_format_ms(ms)} — {label}", lambda i=idx: self.remove_bookmark(i))
+        menu.exec(self.btn_bookmarks.mapToGlobal(self.btn_bookmarks.rect().topLeft()))
+
+    def _prompt_named_bookmark(self) -> None:
+        pos = max(0, int(self.player.position()))
+        text, ok = QInputDialog.getText(
+            self,
+            "Add Bookmark",
+            f"Label for bookmark at {_format_ms(pos)}:",
+            text=f"Bookmark {_format_ms(pos)}",
+        )
+        if ok:
+            self.add_bookmark(text)
+
+    def toggle_remaining_time(self) -> None:
+        self._show_remaining_time = not self._show_remaining_time
+        self._refresh_time_label(self.player.position(), self.player.duration())
+
+    def _refresh_time_label(self, pos: int, dur: int) -> None:
+        if self._show_remaining_time and dur > 0:
+            rem = max(0, dur - pos)
+            self.time_label.setText(f"-{_format_ms(rem)} / {_format_ms(dur)}")
+        else:
+            self.time_label.setText(f"{_format_ms(pos)} / {_format_ms(dur)}")
 
     def _on_codec_detected(self, path_str: str, codec: str) -> None:
         if codec != "av1" or self._current_path is None or str(self._current_path) != path_str:
@@ -2317,10 +2951,15 @@ class VideoPlayerWidget(QWidget):
             return None
         new_pos = max(0, min(dur, self.player.position() + delta_ms))
         self.player.setPosition(new_pos)
+        delta_s = delta_ms // 1000
+        arrow = "⏩" if delta_ms >= 0 else "⏪"
+        sign = "+" if delta_s >= 0 else ""
+        self.show_osd(f"{arrow} {_format_ms(new_pos)} ({sign}{delta_s}s)", 1200)
         return new_pos
 
     def toggle_mute(self) -> None:
         self.set_muted(not self.audio.isMuted())
+        self.show_osd("🔇 Muted" if self.audio.isMuted() else f"🔊 {self.volume}%", 1200)
 
     def set_muted(self, muted: bool) -> None:
         self.audio.setMuted(muted)
@@ -2344,6 +2983,7 @@ class VideoPlayerWidget(QWidget):
         elif new_val > 0 and not self.audio.isMuted():
             self.mute_btn.setText("🔊")
         self.volumeStepped.emit(new_val, self.audio.isMuted())
+        self.show_osd("🔇 0%" if new_val == 0 or self.audio.isMuted() else f"🔊 {new_val}%", 1200)
         return new_val
 
     def _on_volume_changed(self, value: int) -> None:
@@ -2392,6 +3032,8 @@ class VideoPlayerWidget(QWidget):
         return self.video_stack.currentWidget() is self.adjusted_view
 
     def _sync_video_output(self) -> None:
+        if self._is_audio_only:
+            return
         needs_custom = self._color_active or self.is_zoomed
         if needs_custom and not self._using_custom_view:
             paused_frame = self.video_widget.videoSink().videoFrame()
@@ -2409,6 +3051,7 @@ class VideoPlayerWidget(QWidget):
         self._sync_video_output()
         if abs(new_zoom - old_zoom) > 1e-4:
             self.zoomChanged.emit(new_zoom)
+            self.show_osd("🔍 100%" if new_zoom <= 1.001 else f"🔍 {int(round(new_zoom * 100))}%", 1200)
         return new_zoom
 
     def zoom_in(self, factor: float = 1.25, anchor: Optional[QPointF] = None) -> float:
@@ -2493,12 +3136,13 @@ class VideoPlayerWidget(QWidget):
         rate = self.speed_combo.itemData(index)
         if rate:
             self.player.setPlaybackRate(float(rate))
+            self.show_osd(f"⏩ {float(rate):g}x", 1200)
 
     def _on_slider_pressed(self) -> None:
         self._slider_dragging = True
         self.player.setPosition(self.seek_slider.value())
         dur = self.player.duration()
-        self.time_label.setText(f"{_format_ms(self.seek_slider.value())} / {_format_ms(dur)}")
+        self._refresh_time_label(self.seek_slider.value(), dur)
 
     def _on_slider_released(self) -> None:
         self._slider_dragging = False
@@ -2506,7 +3150,7 @@ class VideoPlayerWidget(QWidget):
 
     def _on_slider_moved(self, pos: int) -> None:
         dur = self.player.duration()
-        self.time_label.setText(f"{_format_ms(pos)} / {_format_ms(dur)}")
+        self._refresh_time_label(pos, dur)
 
     def _on_position_changed(self, pos: int) -> None:
         if self.ab_loop and self.has_trim_points() and not self._slider_dragging:
@@ -2519,12 +3163,13 @@ class VideoPlayerWidget(QWidget):
         if not self._slider_dragging:
             self.seek_slider.setValue(pos)
             dur = self.player.duration()
-            self.time_label.setText(f"{_format_ms(pos)} / {_format_ms(dur)}")
+            self._refresh_time_label(pos, dur)
+        self._update_subtitle_overlay(pos)
 
     def _on_duration_changed(self, dur: int) -> None:
         self.seek_slider.setRange(0, dur)
         pos = self.player.position()
-        self.time_label.setText(f"{_format_ms(pos)} / {_format_ms(dur)}")
+        self._refresh_time_label(pos, dur)
 
     def _on_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
         if state == QMediaPlayer.PlaybackState.PlayingState:

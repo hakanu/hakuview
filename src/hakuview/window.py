@@ -50,7 +50,8 @@ from PySide6.QtWidgets import (
 from . import __app_name__, __version__, dialogs, display_version
 from .canvas import ImageCanvas
 from .color_bar import ColorAdjustBar, DrawAnnotateBar, PasteOverlayBar
-from .folder_scanner import SORT_MODES, SUPPORTED_EXTENSIONS, FolderNavigator, is_video_file
+from .folder_scanner import SORT_MODES, SUPPORTED_EXTENSIONS, FolderNavigator, is_audio_file, is_playable_media, is_video_file
+from .subtitles import is_subtitle_file, parse_timestamp_ms
 from .formatting import format_ms as _format_ms, human_size
 from .image_ops import (
     COMPRESSION_MODES,
@@ -108,6 +109,15 @@ class HakuViewWindow(QMainWindow):
         self.cache = ImagePreloadCache(max_items=10)
         self.document: Optional[ImageDocument] = None
         self.current_is_video: bool = False
+        self.current_is_audio: bool = False
+        self._current_stream_url: Optional[str] = None
+        self._always_on_top: bool = False
+        self._minimal_mode: bool = False
+        self._fs_ui_hidden: bool = False
+        self._fs_idle_timer = QTimer(self)
+        self._fs_idle_timer.setSingleShot(True)
+        self._fs_idle_timer.setInterval(2500)
+        self._fs_idle_timer.timeout.connect(self._on_fs_idle_timeout)
         self._info_visible: bool = False
         self._prompt_unsaved: bool = True
         self._default_save_dir: Optional[Path] = Path(default_save_dir) if default_save_dir is not None else None
@@ -128,6 +138,9 @@ class HakuViewWindow(QMainWindow):
         self.apply_settings()
         # Follow the desktop's light/dark switch live when the theme is "system".
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_system_color_scheme_changed)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
 
         self.setWindowTitle(__app_name__)
         self.setWindowIcon(QIcon(str(ensure_hakuview_ico())))
@@ -281,6 +294,7 @@ class HakuViewWindow(QMainWindow):
             vv.screencapRequested.connect(self.save_video_screencap)
             vv.zoomChanged.connect(self._on_video_zoom_changed)
             vv.volumeStepped.connect(self._on_video_volume_stepped)
+            vv.bookmarksChanged.connect(self._on_bookmarks_changed)
             vv.playbackFailed.connect(lambda msg: self.status.showMessage(f"⚠ {msg}", 8000))
             self.stack.addWidget(vv)
             self._video_view = vv
@@ -347,6 +361,7 @@ class HakuViewWindow(QMainWindow):
         # File ▾ : top-left File menu with Open, New Window, Save, Save As / Convert Format (image & video), Rename, Trash, Info, Exit.
         self.file_menu = QMenu(self)
         self.act_file_open = self.file_menu.addAction("📂  Open File...   (O / Ctrl+O)", self.open_file_dialog)
+        self.act_file_open_url = self.file_menu.addAction("🌐  Open Stream / URL...   (Ctrl+U)", self.open_url_dialog)
         self.act_file_new = self.file_menu.addAction("📄  New Empty Window   (Ctrl+N)", self.new_empty_window)
         self.file_menu.addSeparator()
         self.act_file_save = self.file_menu.addAction("💾  Save   (Ctrl+S)", self.save_current)
@@ -829,6 +844,17 @@ class HakuViewWindow(QMainWindow):
             (("Ctrl+Z",), self.undo_edit, "Ctrl+Z", "Undo last edit"),
             (("Ctrl+M",), self.random_item, "Ctrl+M", "Jump to random file in folder"),
             (("Ctrl+G",), self.show_goto_dialog, "Ctrl+G", "Go to file by number or name"),
+            (("Ctrl+U",), self.open_url_dialog, "Ctrl+U", "Open network stream / video URL"),
+            (("Ctrl+T",), self.show_jump_to_time_dialog, "Ctrl+T", "Video/Audio: jump to timestamp (e.g. 1:30, 50%, +30s)"),
+            (("Ctrl+B",), self.add_video_bookmark, "Ctrl+B", "Video/Audio: add bookmark at current timestamp"),
+            (("Shift+V",), self.cycle_video_subtitles, "Shift+V", "Video: cycle / toggle subtitle tracks"),
+            (("Shift+U",), self.cycle_video_audio_track, "Shift+U", "Video: cycle audio tracks"),
+            (("Alt+G",), lambda: self.adjust_subtitle_delay(-100), "Alt+G / Alt+H", "Video: subtitle delay -100 ms / +100 ms"),
+            (("Alt+H",), lambda: self.adjust_subtitle_delay(100), None, None),
+            (("Shift+PgUp",), lambda: self.jump_video_marker(-1), "Shift+PgUp / PgDn", "Video/Audio: previous / next chapter or bookmark"),
+            (("Shift+PgDown",), lambda: self.jump_video_marker(1), None, None),
+            (("Alt+T",), self.toggle_always_on_top, "Alt+T", "Toggle Always on Top"),
+            (("Ctrl+H",), self.toggle_minimal_mode, "Ctrl+H", "Toggle Minimal / Picture-in-Picture mode"),
             (("S",), self.save_video_frame, "S", "Video: save current frame next to video as PNG"),
             (("I", "Ctrl+I"), self._on_key_i, "I / Ctrl+I", "Media Inspector (I marks video In-point)"),
             (("Shift+I",), self.toggle_info_overlay, "Shift+I", "Toggle info HUD overlay"),
@@ -1068,6 +1094,8 @@ class HakuViewWindow(QMainWindow):
             self.canvas.clear_selection()
         elif self.slideshow_active:
             self.set_slideshow(False)
+        elif self._minimal_mode:
+            self.toggle_minimal_mode(False)
         elif self.isFullScreen():
             self.toggle_fullscreen()
 
@@ -1090,9 +1118,14 @@ class HakuViewWindow(QMainWindow):
         urls = event.mimeData().urls()
         if not urls:
             return
-        local_path = urls[0].toLocalFile()
+        url = urls[0]
+        local_path = url.toLocalFile()
         if local_path:
             p = Path(local_path)
+            if p.is_file() and is_subtitle_file(p) and self.current_is_video:
+                self.video_view.load_subtitle_file(p, announce=True)
+                self.status.showMessage(f"Loaded subtitles: {p.name}", 2500)
+                return
             shift_held = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
             if shift_held and not self.current_is_video and self.document is not None and p.is_file():
                 img = load_qimage_fast(p)
@@ -1100,6 +1133,8 @@ class HakuViewWindow(QMainWindow):
                     self.start_paste_overlay(img)
                     return
             self.open_path(p)
+        elif url.scheme().lower() in ("http", "https", "rtsp", "rtmp", "mms"):
+            self.open_stream_url(url.toString())
 
     # ------------------------------------------------------------------
     # Opening & Cycling Media in Folder
@@ -1246,11 +1281,18 @@ class HakuViewWindow(QMainWindow):
             self._update_ui_state()
             return False
 
-        if is_video_file(current):
+        if is_playable_media(current):
             self.current_is_video = True
+            self.current_is_audio = is_audio_file(current)
+            self._current_stream_url = None
             self.document = None
             self.stack.setCurrentWidget(self.video_view)
-            self.video_view.load_video(current, slideshow_active=self.slideshow_active)
+            self.video_view.load_video(
+                current,
+                slideshow_active=self.slideshow_active,
+                is_audio=self.current_is_audio,
+                bookmarks=self.app_settings.get_bookmarks(str(current)),
+            )
             if self.slideshow_active:
                 self._start_slideshow_timer()
             self._update_ui_state()
@@ -1259,6 +1301,8 @@ class HakuViewWindow(QMainWindow):
 
         # Image file
         self.current_is_video = False
+        self.current_is_audio = False
+        self._current_stream_url = None
         if self._video_view is not None:
             self._video_view.stop()
         self.stack.setCurrentWidget(self.canvas)
@@ -2754,13 +2798,158 @@ class HakuViewWindow(QMainWindow):
 
     def _apply_fullscreen_chrome(self) -> None:
         fullscreen = self.isFullScreen()
+        self._fs_idle_timer.stop()
+        self._fs_ui_hidden = False
+        self.unsetCursor()
+        if self._video_view is not None:
+            self._video_view.unsetCursor()
+            self._video_view.video_stack.unsetCursor()
+            self._video_view.controls_bar.setVisible(not self._minimal_mode)
+        show_bars = not fullscreen and not self._minimal_mode
         for bar in (self.top_bar, self.status):
-            bar.setVisible(not fullscreen)
+            bar.setVisible(show_bars)
         self.fs_overlay.setVisible(fullscreen)
         if fullscreen:
             self.fs_overlay.place()
             # The fullscreen geometry usually arrives after the state change; re-pin once it has.
             QTimer.singleShot(0, self.fs_overlay, self.fs_overlay.place)
+            self._fs_idle_timer.start()
+
+    def _on_fs_idle_timeout(self) -> None:
+        if not self.isFullScreen():
+            return
+        self._fs_ui_hidden = True
+        self.fs_overlay.hide()
+        if self._video_view is not None and self.current_is_video:
+            self._video_view.controls_bar.hide()
+            self._video_view.video_stack.setCursor(Qt.CursorShape.BlankCursor)
+        self.setCursor(Qt.CursorShape.BlankCursor)
+
+    def _reveal_fullscreen_ui(self) -> None:
+        if not self.isFullScreen():
+            return
+        if self._fs_ui_hidden:
+            self._fs_ui_hidden = False
+            self.unsetCursor()
+            self.fs_overlay.show()
+            self.fs_overlay.place()
+            if self._video_view is not None and self.current_is_video:
+                self._video_view.video_stack.unsetCursor()
+                if not self._minimal_mode:
+                    self._video_view.controls_bar.show()
+        self._fs_idle_timer.start()
+
+    def eventFilter(self, watched, event: QEvent) -> bool:
+        if self.isFullScreen() and event.type() == QEvent.Type.MouseMove:
+            if isinstance(watched, QWidget) and (watched is self or self.isAncestorOf(watched)):
+                self._reveal_fullscreen_ui()
+        return super().eventFilter(watched, event)
+
+    def toggle_always_on_top(self, enabled: Optional[bool] = None) -> bool:
+        active = (not self._always_on_top) if enabled is None else bool(enabled)
+        self._always_on_top = active
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, active)
+        if was_visible:
+            self.show()
+        msg = "📌 Always on Top: ON" if active else "📌 Always on Top: OFF"
+        self.status.showMessage(msg, 2000)
+        if self._video_view is not None and self.current_is_video:
+            self._video_view.show_osd(msg, 1400)
+        return active
+
+    def toggle_minimal_mode(self, enabled: Optional[bool] = None) -> bool:
+        active = (not self._minimal_mode) if enabled is None else bool(enabled)
+        self._minimal_mode = active
+        if not self.isFullScreen():
+            for bar in (self.top_bar, self.status):
+                bar.setVisible(not active)
+        if self._video_view is not None:
+            self._video_view.controls_bar.setVisible(not active and not self._fs_ui_hidden)
+        msg = "🪟 Minimal / PiP Mode: ON (Ctrl+H or Esc to restore)" if active else "🪟 Minimal Mode: OFF"
+        self.status.showMessage(msg, 2500)
+        if self._video_view is not None and self.current_is_video:
+            self._video_view.show_osd("🪟 Minimal / PiP Mode" if active else "🪟 Normal Mode", 1500)
+        return active
+
+    def open_url_dialog(self) -> Optional[str]:
+        url, ok = QInputDialog.getText(
+            self,
+            "Open Network Stream / URL",
+            "Enter video or audio stream URL (http://, https://, rtsp://):",
+            text=self._current_stream_url or "",
+        )
+        if ok and url.strip():
+            self.open_stream_url(url.strip())
+            return url.strip()
+        return None
+
+    def open_stream_url(self, url: str) -> None:
+        if not self._confirm_discard_or_save():
+            return
+        self.current_is_video = True
+        self.current_is_audio = False
+        self._current_stream_url = url
+        self.document = None
+        self.stack.setCurrentWidget(self.video_view)
+        self.video_view.load_url(
+            url,
+            slideshow_active=False,
+            bookmarks=self.app_settings.get_bookmarks(url),
+        )
+        self._update_ui_state()
+        self.status.showMessage(f"Streaming: {url}", 4000)
+
+    def show_jump_to_time_dialog(self) -> Optional[int]:
+        if not self.current_is_video:
+            return None
+        cur_ms = self.video_view.player.position()
+        dur_ms = self.video_view.player.duration()
+        text, ok = QInputDialog.getText(
+            self,
+            "Jump to Timestamp",
+            "Enter timestamp (e.g. 1:30, 01:05:00, 90s, 50%, +30s):",
+            text=_format_ms(cur_ms),
+        )
+        if not ok or not text.strip():
+            return None
+        target_ms = parse_timestamp_ms(text, duration_ms=dur_ms if dur_ms > 0 else None, current_ms=cur_ms)
+        if target_ms is None:
+            self.status.showMessage(f"Invalid timestamp: {text}", 2500)
+            return None
+        self.video_view.player.setPosition(target_ms)
+        self.video_view.show_osd(f"⏩ Jumped to {_format_ms(target_ms)}", 1500)
+        self.status.showMessage(f"Jumped to {_format_ms(target_ms)}", 2000)
+        return target_ms
+
+    def add_video_bookmark(self) -> None:
+        if not self.current_is_video:
+            return
+        self.video_view.add_bookmark()
+
+    def _on_bookmarks_changed(self, media_key: str, bookmarks: list) -> None:
+        if media_key:
+            self.app_settings.set_bookmarks(media_key, bookmarks)
+
+    def cycle_video_subtitles(self) -> None:
+        if not self.current_is_video:
+            return
+        self.video_view.cycle_subtitle_track()
+
+    def cycle_video_audio_track(self) -> None:
+        if not self.current_is_video:
+            return
+        self.video_view.cycle_audio_track()
+
+    def adjust_subtitle_delay(self, delta_ms: int) -> None:
+        if not self.current_is_video:
+            return
+        self.video_view.adjust_subtitle_delay(delta_ms)
+
+    def jump_video_marker(self, direction: int) -> None:
+        if not self.current_is_video:
+            return
+        self.video_view.jump_marker(direction)
 
     def toggle_info_overlay(self) -> None:
         self._info_visible = not self._info_visible
@@ -2888,10 +3077,10 @@ class HakuViewWindow(QMainWindow):
     def _update_ui_state(self) -> None:
         nav_cur = self.navigator.current_file
         cur = self._active_media_path
-        on_disk = nav_cur is not None
-        has_media = cur is not None
+        on_disk = nav_cur is not None and not self._current_stream_url
+        has_media = (cur is not None) or bool(self._current_stream_url)
         is_img = has_media and not self.current_is_video and self.document is not None
-        is_vid = on_disk and self.current_is_video
+        is_vid = on_disk and self.current_is_video and not self.current_is_audio
         self.color_bar.set_video_mode(bool(is_vid))
 
         self.btn_prev.setEnabled(self.navigator.count > 1)
@@ -2959,11 +3148,20 @@ class HakuViewWindow(QMainWindow):
         self.btn_undo.setEnabled(can_undo)
         self.btn_save.setEnabled(modified or has_color_adj)
 
-        if not has_media or cur is None:
+        if not has_media or (cur is None and not self._current_stream_url):
             self.setWindowTitle(__app_name__)
             self.lbl_position.setText("[0 / 0]")
             self.lbl_filename.setText("No file loaded")
             self.lbl_dimensions.setText("")
+            self.lbl_zoom.setText("")
+            self.lbl_modified.setText("")
+            return
+
+        if self._current_stream_url:
+            self.setWindowTitle(f"{self._current_stream_url} — {__app_name__}")
+            self.lbl_position.setText("[Stream]")
+            self.lbl_filename.setText(self._current_stream_url)
+            self.lbl_dimensions.setText("STREAM")
             self.lbl_zoom.setText("")
             self.lbl_modified.setText("")
             return
@@ -3000,7 +3198,7 @@ class HakuViewWindow(QMainWindow):
             if self._info_visible and on_disk:
                 self.canvas.set_info_overlay(True, self._build_info_text())
         else:
-            self.lbl_dimensions.setText("VIDEO" if is_vid else "")
+            self.lbl_dimensions.setText("AUDIO" if self.current_is_audio else ("VIDEO" if is_vid else ""))
             self.lbl_zoom.setText("")
             if has_color_adj:
                 self.lbl_modified.setText("● COLOR ADJ (Ctrl+S to save frame)")
@@ -3011,6 +3209,10 @@ class HakuViewWindow(QMainWindow):
         if not self._confirm_discard_or_save():
             event.ignore()
             return
+        self._fs_idle_timer.stop()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.removeEventFilter(self)
         self._save_session()
         if self._video_view is not None:
             self._video_view.stop()
@@ -3123,6 +3325,17 @@ class HakuViewWindow(QMainWindow):
         add("⊞ Fit to Window (0)", self.canvas.zoom_fit, is_img, view_menu)
         add("1:1 Actual Size (1)", self.canvas.zoom_actual, is_img, view_menu)
         add("⛶ Fullscreen (F)", self.toggle_fullscreen, True, view_menu)
+        aot = add("📌 Always on Top (Alt+T)", self.toggle_always_on_top, True, view_menu)
+        aot.setCheckable(True)
+        aot.setChecked(self._always_on_top)
+        mini = add("🪟 Minimal / PiP Mode (Ctrl+H)", self.toggle_minimal_mode, True, view_menu)
+        mini.setCheckable(True)
+        mini.setChecked(self._minimal_mode)
+        if is_vid:
+            view_menu.addSeparator()
+            add("⏩ Jump to Timestamp... (Ctrl+T)", self.show_jump_to_time_dialog, True, view_menu)
+            add("💬 Subtitles && Audio Tracks...", self.video_view.show_tracks_menu, True, view_menu)
+            add("🔖 Chapters && Bookmarks... (Ctrl+B)", self.video_view.show_bookmarks_menu, True, view_menu)
         sort_menu = view_menu.addMenu("Sort Files By")
         sort_group = QActionGroup(sort_menu)
         for mode, label in SORT_MODES.items():
