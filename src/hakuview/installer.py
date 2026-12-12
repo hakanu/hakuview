@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -310,6 +311,137 @@ def _reg_delete_tree(path: str) -> bool:
     return True
 
 
+def _parse_ico_for_pe_resources(ico_bytes: bytes) -> tuple[bytes, list[tuple[int, bytes]]]:
+    """Convert raw .ico bytes into (RT_GROUP_ICON bytes, [(icon_id, RT_ICON bytes), ...])."""
+    if len(ico_bytes) < 6:
+        raise ValueError("ICO file too small")
+    reserved, img_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+    if reserved != 0 or img_type != 1 or count == 0:
+        raise ValueError("Invalid ICO header")
+    if len(ico_bytes) < 6 + count * 16:
+        raise ValueError("Truncated ICO directory")
+
+    group_parts = [struct.pack("<HHH", 0, 1, count)]
+    icon_entries: list[tuple[int, bytes]] = []
+    for idx in range(count):
+        b_w, b_h, b_cc, b_res, planes, bpp, size, offset = struct.unpack_from("<BBBBHHII", ico_bytes, 6 + idx * 16)
+        if offset + size > len(ico_bytes):
+            raise ValueError("Truncated ICO image data")
+        icon_id = idx + 1
+        group_parts.append(struct.pack("<BBBBHHIH", b_w, b_h, b_cc, b_res, planes, bpp, size, icon_id))
+        icon_entries.append((icon_id, ico_bytes[offset : offset + size]))
+    return b"".join(group_parts), icon_entries
+
+
+def _pe_overlay_bytes(pe_bytes: bytes) -> bytes:
+    """Return any trailing overlay bytes appended past the last PE section (e.g. uv trampoline footer)."""
+    if len(pe_bytes) < 64 or pe_bytes[:2] != b"MZ":
+        return b""
+    pe_offset = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    if pe_offset + 24 > len(pe_bytes) or pe_bytes[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        return b""
+    num_sections = struct.unpack_from("<H", pe_bytes, pe_offset + 6)[0]
+    opt_hdr_size = struct.unpack_from("<H", pe_bytes, pe_offset + 20)[0]
+    sec_table = pe_offset + 24 + opt_hdr_size
+    if sec_table + num_sections * 40 > len(pe_bytes):
+        return b""
+    pe_end = 0
+    for i in range(num_sections):
+        raw_size, raw_ptr = struct.unpack_from("<II", pe_bytes, sec_table + i * 40 + 16)
+        if raw_size and raw_ptr:
+            pe_end = max(pe_end, raw_ptr + raw_size)
+    if 0 < pe_end < len(pe_bytes):
+        return pe_bytes[pe_end:]
+    return b""
+
+
+def _embed_icon_in_windows_exe(exe_path: Path, ico_path: Path) -> bool:
+    """Embed `ico_path` as RT_GROUP_ICON (#1) inside a Windows PE executable (preserving PE overlays).
+
+    Windows 11 Explorer's video thumbnail app-badge extracts the icon directly from the target
+    .exe binary; uv's generated hakuview-gui.exe trampoline ships with no icon resource.
+    Works on a temp copy first so the original executable is never left half-written.
+    """
+    if not sys.platform.startswith("win") or not exe_path.exists() or not ico_path.exists():
+        return False
+    tmp_path = exe_path.with_name(exe_path.name + ".icontmp")
+    try:
+        ico_bytes = ico_path.read_bytes()
+        group_bytes, icon_entries = _parse_ico_for_pe_resources(ico_bytes)
+        orig_bytes = exe_path.read_bytes()
+        overlay = _pe_overlay_bytes(orig_bytes)
+        shutil.copy2(exe_path, tmp_path)
+
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.BeginUpdateResourceW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
+        kernel32.BeginUpdateResourceW.restype = wintypes.HANDLE
+        kernel32.UpdateResourceW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.WORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.UpdateResourceW.restype = wintypes.BOOL
+        kernel32.EndUpdateResourceW.argtypes = [wintypes.HANDLE, wintypes.BOOL]
+        kernel32.EndUpdateResourceW.restype = wintypes.BOOL
+
+        RT_ICON = ctypes.c_void_p(3)
+        RT_GROUP_ICON = ctypes.c_void_p(14)
+
+        handle = kernel32.BeginUpdateResourceW(str(tmp_path), False)
+        if not handle:
+            return False
+        committed = False
+        try:
+            for icon_id, data in icon_entries:
+                if not kernel32.UpdateResourceW(
+                    handle,
+                    ctypes.cast(RT_ICON, wintypes.LPCWSTR),
+                    ctypes.cast(ctypes.c_void_p(icon_id), wintypes.LPCWSTR),
+                    0,
+                    data,
+                    len(data),
+                ):
+                    return False
+            if not kernel32.UpdateResourceW(
+                handle,
+                ctypes.cast(RT_GROUP_ICON, wintypes.LPCWSTR),
+                ctypes.cast(ctypes.c_void_p(1), wintypes.LPCWSTR),
+                0,
+                group_bytes,
+                len(group_bytes),
+            ):
+                return False
+            if not kernel32.EndUpdateResourceW(handle, False):
+                return False
+            committed = True
+        finally:
+            if not committed:
+                kernel32.EndUpdateResourceW(handle, True)
+
+        # Preserve trailing PE overlay bytes (e.g. uv trampoline script footer) if EndUpdateResourceW stripped them.
+        if overlay:
+            updated = tmp_path.read_bytes()
+            if not updated.endswith(overlay):
+                tmp_path.write_bytes(updated + overlay)
+
+        os.replace(tmp_path, exe_path)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
 def _refresh_windows_shell() -> None:
     """Tell Explorer associations changed and rebuild its icon cache, so the new icon
     appears in "Open with" without logging out."""
@@ -335,6 +467,17 @@ def _install_windows_integration() -> str:
     icon = f"{ico_path},0"
     exec_cmd = _resolve_windows_command()
     open_cmd = f'{exec_cmd} "%1"'
+
+    # 0. Embed hakuview.ico directly into hakuview-gui.exe (and hakuview.exe if unlocked) so
+    # Windows 11 Explorer's video thumbnail app-badge extracts the real HakuView icon instead of
+    # the generic blue window fallback.
+    if exec_cmd.startswith('"'):
+        exe_candidate = Path(exec_cmd.split('"', 2)[1])
+        if exe_candidate.suffix.lower() == ".exe" and exe_candidate.name.lower() in _WIN_APP_EXES:
+            _embed_icon_in_windows_exe(exe_candidate, ico_path)
+            sibling = exe_candidate.with_name("hakuview.exe" if exe_candidate.name.lower() == "hakuview-gui.exe" else "hakuview-gui.exe")
+            if sibling.exists():
+                _embed_icon_in_windows_exe(sibling, ico_path)
 
     # 1. Explorer context menu ONLY for media perceived types (image/video/audio) and folders,
     # never for "*" (which caused HakuView to appear for .txt and unrelated files).

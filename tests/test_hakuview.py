@@ -3606,6 +3606,40 @@ def test_self_update_refreshes_desktop_integration_when_installed(monkeypatch) -
     assert calls == []
 
 
+def test_ico_pe_resource_parser_and_pe_overlay_detection(tmp_path: Path) -> None:
+    import struct
+    from PIL import Image
+    from hakuview import installer
+
+    # Build a real multi-size ICO and verify GRPICONDIR + RT_ICON parsing
+    ico_path = tmp_path / "test.ico"
+    Image.new("RGBA", (64, 64), (56, 189, 248, 255)).save(
+        str(ico_path), format="ICO", sizes=[(16, 16), (32, 32), (64, 64)]
+    )
+    group_bytes, entries = installer._parse_ico_for_pe_resources(ico_path.read_bytes())
+    reserved, img_type, count = struct.unpack_from("<HHH", group_bytes, 0)
+    assert (reserved, img_type, count) == (0, 1, 3)
+    assert len(group_bytes) == 6 + 3 * 14
+    assert [eid for eid, _ in entries] == [1, 2, 3]
+    assert all(len(data) > 0 for _, data in entries)
+
+    # Synthetic minimal PE with 1 section ending at offset 0x200 + trailing uv overlay bytes
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    coff = bytearray(24)
+    coff[0:4] = b"PE\x00\x00"
+    struct.pack_into("<H", coff, 6, 1)   # NumberOfSections = 1
+    struct.pack_into("<H", coff, 20, 0)  # SizeOfOptionalHeader = 0
+    sec = bytearray(40)
+    struct.pack_into("<II", sec, 16, 0x100, 0x100)  # SizeOfRawData=0x100, PointerToRawData=0x100 -> pe_end=0x200
+    pe_body = bytes(dos + coff + sec).ljust(0x200, b"\x00")
+    overlay = b"UV-TRAMPOLINE-PAYLOAD"
+    assert installer._pe_overlay_bytes(pe_body + overlay) == overlay
+    assert installer._pe_overlay_bytes(pe_body) == b""
+
+
+
 
 
 
