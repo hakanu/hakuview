@@ -369,8 +369,9 @@ def _install_windows_integration() -> str:
                 _reg_set(rf"{base}\ShellEx\{shellex}", {"": thumbnailer})
 
     # 3. Applications\<exe>: set ApplicationIcon + DefaultIcon so existing UserChoice entries
-    # show the real HakuView icon instead of the generic Windows window icon, and set NoOpenWith
-    # so Windows doesn't offer the raw .exe stub for unrelated file types like .txt.
+    # and the Windows 11 Open With dialog show the real HakuView icon instead of the generic
+    # Windows window icon. Never set NoOpenWith here — Windows 11 uses it to suppress ProgIDs
+    # targeting this exe from Default Apps and the "Always" button in Open With.
     for exe_name in _WIN_APP_EXES:
         app_path = rf"Software\Classes\Applications\{exe_name}"
         _reg_set(
@@ -381,9 +382,14 @@ def _install_windows_integration() -> str:
                 "ApplicationIcon": icon,
                 "ApplicationCompany": "HakuView",
                 "ApplicationDescription": "Fast, keyboard-driven image, video, and audio viewer",
-                "NoOpenWith": "",
             },
         )
+        # Clean up NoOpenWith if written by v0.9.7/v0.9.8
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_path, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, "NoOpenWith")
+        except OSError:
+            pass
         _reg_set(app_path + r"\DefaultIcon", {"": icon})
         _reg_set(app_path + r"\shell\open", {"Icon": icon})
         _reg_set(app_path + r"\shell\open\command", {"": open_cmd})

@@ -1608,6 +1608,8 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
         del keys[path]
 
     def delete_value(key, name):
+        if name not in keys[key.path]:
+            raise OSError(name)
         del keys[key.path][name]
 
     fake = types.SimpleNamespace(
@@ -1625,9 +1627,10 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(installer.shutil, "which", lambda name: str(gui) if name == "hakuview-gui" else None)
     monkeypatch.setattr(installer, "_refresh_windows_shell", lambda: None)
 
-    # Pre-seed legacy "*" context menu from an older install to verify cleanup
+    # Pre-seed legacy "*" context menu and stale NoOpenWith to verify cleanup
     keys[r"Software\Classes\*\shell\HakuView"] = {"": "Open with HakuView"}
     keys[r"Software\Classes\*\shell\HakuView\command"] = {"": "old"}
+    keys[r"Software\Classes\Applications\hakuview-gui.exe"] = {"NoOpenWith": ""}
 
     installer._install_windows_integration()
     icon = f"{ico},0"  # unquoted "path,index", even with spaces in the path
@@ -1644,7 +1647,7 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
     assert "HakuView.Audio" in keys[r"Software\Classes\.mp3\OpenWithProgids"]
     app_exe = keys[r"Software\Classes\Applications\hakuview-gui.exe"]
     assert app_exe["ApplicationIcon"] == icon
-    assert "NoOpenWith" in app_exe
+    assert "NoOpenWith" not in app_exe
     assert keys[r"Software\Classes\Applications\hakuview-gui.exe\DefaultIcon"][""] == icon
     assert keys[r"Software\HakuView\Capabilities"]["ApplicationIcon"] == icon
     assert keys[r"Software\HakuView\Capabilities\FileAssociations"][".mp4"] == "HakuView.Video"
