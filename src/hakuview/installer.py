@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from .folder_scanner import IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
+from .folder_scanner import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
 
 HAKUVIEW_SVG_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <rect width="128" height="128" rx="26" fill="#0f172a"/>
@@ -34,6 +34,13 @@ MIME_TYPES = [
     "video/webm",
     "video/x-msvideo",
     "video/quicktime",
+    "audio/mpeg",
+    "audio/flac",
+    "audio/wav",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/aac",
+    "audio/opus",
 ]
 
 
@@ -204,7 +211,7 @@ def ensure_hakuview_ico() -> Path:
         base_dir = Path.home() / ".local" / "share" / "icons" / "hakuview"
 
     ico_path = base_dir / "hakuview.ico"
-    if ico_path.exists():
+    if ico_path.exists() and ico_path.stat().st_size > 0:
         return ico_path
 
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -236,9 +243,18 @@ _SHELLEX_THUMBNAIL_KEYS = ("{e357fccd-a995-4576-b01f-234630154e96}", "{BB2E617C-
 _WIN_PROGIDS = {
     "HakuView.Image": ("HakuView Image", "image", _PHOTO_THUMBNAILER, IMAGE_EXTENSIONS),
     "HakuView.Video": ("HakuView Video", "video", _VIDEO_THUMBNAILER, VIDEO_EXTENSIONS),
+    "HakuView.Audio": ("HakuView Audio", "audio", None, AUDIO_EXTENSIONS),
 }
 _WIN_APP_EXES = ("hakuview-gui.exe", "hakuview.exe")
-_WIN_CONTEXT_MENU_KEYS = (r"Software\Classes\*\shell\HakuView", r"Software\Classes\Directory\shell\HakuView")
+_WIN_CONTEXT_MENU_KEYS = (
+    r"Software\Classes\SystemFileAssociations\image\shell\HakuView",
+    r"Software\Classes\SystemFileAssociations\video\shell\HakuView",
+    r"Software\Classes\SystemFileAssociations\audio\shell\HakuView",
+    r"Software\Classes\Directory\shell\HakuView",
+)
+_WIN_LEGACY_CONTEXT_MENU_KEYS = (r"Software\Classes\*\shell\HakuView",)
+_WIN_CAPABILITIES_KEY = r"Software\HakuView\Capabilities"
+_WIN_REGISTERED_APPS_KEY = r"Software\RegisteredApplications"
 
 
 def _resolve_windows_command() -> str:
@@ -320,9 +336,12 @@ def _install_windows_integration() -> str:
     exec_cmd = _resolve_windows_command()
     open_cmd = f'{exec_cmd} "%1"'
 
-    # 1. Explorer context menu for all files and folders.
+    # 1. Explorer context menu ONLY for media perceived types (image/video/audio) and folders,
+    # never for "*" (which caused HakuView to appear for .txt and unrelated files).
+    for legacy_key in _WIN_LEGACY_CONTEXT_MENU_KEYS:
+        _reg_delete_tree(legacy_key)
     for target in _WIN_CONTEXT_MENU_KEYS:
-        title = "Open with HakuView" if "*" in target else "Open Folder in HakuView"
+        title = "Open Folder in HakuView" if "\\Directory\\" in target else "Open with HakuView"
         _reg_set(target, {"": title, "Icon": icon})
         _reg_set(target + r"\command", {"": open_cmd})
 
@@ -340,24 +359,53 @@ def _install_windows_integration() -> str:
                 "ApplicationName": "HakuView",
                 "ApplicationIcon": icon,
                 "ApplicationCompany": "HakuView",
-                "ApplicationDescription": "Fast, keyboard-driven image and video viewer",
+                "ApplicationDescription": "Fast, keyboard-driven image, video, and audio viewer",
             },
         )
         _reg_set(base + r"\shell\open", {"Icon": icon})
         _reg_set(base + r"\shell\open\command", {"": open_cmd})
-        for shellex in _SHELLEX_THUMBNAIL_KEYS:
-            _reg_set(rf"{base}\ShellEx\{shellex}", {"": thumbnailer})
+        if thumbnailer:
+            for shellex in _SHELLEX_THUMBNAIL_KEYS:
+                _reg_set(rf"{base}\ShellEx\{shellex}", {"": thumbnailer})
 
-    # 3. Applications\<exe>: used when the user browses to the .exe in "Choose another app".
+    # 3. Applications\<exe>: set ApplicationIcon + DefaultIcon so existing UserChoice entries
+    # show the real HakuView icon instead of the generic Windows window icon, and set NoOpenWith
+    # so Windows doesn't offer the raw .exe stub for unrelated file types like .txt.
     for exe_name in _WIN_APP_EXES:
         app_path = rf"Software\Classes\Applications\{exe_name}"
-        _reg_set(app_path, {"FriendlyAppName": "HakuView"})
+        _reg_set(
+            app_path,
+            {
+                "FriendlyAppName": "HakuView",
+                "ApplicationName": "HakuView",
+                "ApplicationIcon": icon,
+                "ApplicationCompany": "HakuView",
+                "ApplicationDescription": "Fast, keyboard-driven image, video, and audio viewer",
+                "NoOpenWith": "",
+            },
+        )
         _reg_set(app_path + r"\DefaultIcon", {"": icon})
         _reg_set(app_path + r"\shell\open", {"Icon": icon})
         _reg_set(app_path + r"\shell\open\command", {"": open_cmd})
         _reg_set(app_path + r"\SupportedTypes", {ext: "" for ext in sorted(SUPPORTED_EXTENSIONS)})
 
-    # 4. List HakuView under every media extension's "Open with", keeping thumbnails working.
+    # 4. Windows 10/11 Default Apps Capabilities registration (canonical icon + extension list).
+    _reg_set(
+        _WIN_CAPABILITIES_KEY,
+        {
+            "ApplicationName": "HakuView",
+            "ApplicationDescription": "Fast, keyboard-driven image, video, and audio viewer",
+            "ApplicationIcon": icon,
+        },
+    )
+    file_assocs = {}
+    for progid, (_type_name, _perceived, _thumbnailer, exts) in _WIN_PROGIDS.items():
+        for ext in exts:
+            file_assocs[ext] = progid
+    _reg_set(_WIN_CAPABILITIES_KEY + r"\FileAssociations", file_assocs)
+    _reg_set(_WIN_REGISTERED_APPS_KEY, {"HakuView": _WIN_CAPABILITIES_KEY})
+
+    # 5. List HakuView under every media extension's "Open with", keeping thumbnails working.
     # If the user once chose "Always use hakuview-gui.exe", Windows pointed .ext straight at the
     # exe (losing PerceivedType and the thumbnail handlers); point it back at our ProgID.
     for progid, (_type_name, perceived, _thumbnailer, exts) in _WIN_PROGIDS.items():
@@ -384,7 +432,15 @@ def _install_windows_integration() -> str:
 def _uninstall_windows_integration() -> str:
     import winreg  # type: ignore[import-not-found]
 
-    removed = [key for key in _WIN_CONTEXT_MENU_KEYS if _reg_delete_tree(key)]
+    removed = [key for key in (*_WIN_CONTEXT_MENU_KEYS, *_WIN_LEGACY_CONTEXT_MENU_KEYS) if _reg_delete_tree(key)]
+    if _reg_delete_tree(r"Software\HakuView"):
+        removed.append(r"Software\HakuView")
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_REGISTERED_APPS_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, "HakuView")
+            removed.append("RegisteredApplications\\HakuView")
+    except OSError:
+        pass
     for progid, (_type_name, _perceived, _thumbnailer, exts) in _WIN_PROGIDS.items():
         if _reg_delete_tree(rf"Software\Classes\{progid}"):
             removed.append(progid)

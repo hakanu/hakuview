@@ -1625,19 +1625,36 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(installer.shutil, "which", lambda name: str(gui) if name == "hakuview-gui" else None)
     monkeypatch.setattr(installer, "_refresh_windows_shell", lambda: None)
 
+    # Pre-seed legacy "*" context menu from an older install to verify cleanup
+    keys[r"Software\Classes\*\shell\HakuView"] = {"": "Open with HakuView"}
+    keys[r"Software\Classes\*\shell\HakuView\command"] = {"": "old"}
+
     installer._install_windows_integration()
     icon = f"{ico},0"  # unquoted "path,index", even with spaces in the path
-    for progid in ("HakuView.Image", "HakuView.Video"):
+    assert r"Software\Classes\*\shell\HakuView" not in keys
+    assert r"Software\Classes\SystemFileAssociations\image\shell\HakuView" in keys
+    assert r"Software\Classes\SystemFileAssociations\video\shell\HakuView" in keys
+    assert r"Software\Classes\SystemFileAssociations\audio\shell\HakuView" in keys
+    for progid in ("HakuView.Image", "HakuView.Video", "HakuView.Audio"):
         app = keys[rf"Software\Classes\{progid}\Application"]
         assert app["ApplicationName"] == "HakuView" and app["ApplicationIcon"] == icon
         assert keys[rf"Software\Classes\{progid}\DefaultIcon"][""] == icon
         assert keys[rf"Software\Classes\{progid}\shell\open\command"][""] == f'"{gui.resolve()}" "%1"'  # no console window
     assert "HakuView.Image" in keys[r"Software\Classes\.jpg\OpenWithProgids"]
+    assert "HakuView.Audio" in keys[r"Software\Classes\.mp3\OpenWithProgids"]
+    app_exe = keys[r"Software\Classes\Applications\hakuview-gui.exe"]
+    assert app_exe["ApplicationIcon"] == icon
+    assert "NoOpenWith" in app_exe
     assert keys[r"Software\Classes\Applications\hakuview-gui.exe\DefaultIcon"][""] == icon
+    assert keys[r"Software\HakuView\Capabilities"]["ApplicationIcon"] == icon
+    assert keys[r"Software\HakuView\Capabilities\FileAssociations"][".mp4"] == "HakuView.Video"
+    assert ".txt" not in keys[r"Software\HakuView\Capabilities\FileAssociations"]
+    assert keys[r"Software\RegisteredApplications"]["HakuView"] == r"Software\HakuView\Capabilities"
 
     installer._uninstall_windows_integration()
     left = [p for p in keys if "HakuView" in p or "hakuview" in p]
     assert not left, "\n".join(left)
+    assert "HakuView" not in keys.get(r"Software\RegisteredApplications", {})
     assert "HakuView.Image" not in keys[r"Software\Classes\.jpg\OpenWithProgids"]
 
 
