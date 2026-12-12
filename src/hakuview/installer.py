@@ -483,6 +483,46 @@ def _uv_output_shows_updated(output: str) -> bool:
     return False
 
 
+def _has_desktop_integration() -> bool:
+    """True if desktop integration was previously installed on this machine."""
+    if sys.platform.startswith("win"):
+        ico_path = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "HakuView" / "hakuview.ico"
+        if ico_path.exists():
+            return True
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            for key_path in (r"Software\Classes\HakuView.Image", r"Software\Classes\*\shell\HakuView"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ):
+                        return True
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        return False
+    if sys.platform == "darwin":
+        return (Path.home() / "Applications" / "HakuView.app").exists()
+    return (Path.home() / ".local" / "share" / "applications" / "hakuview.desktop").exists()
+
+
+def _refresh_desktop_integration_after_update() -> None:
+    """Re-run `hakuview --install-desktop` in a fresh process so the newly upgraded code refreshes OS integration."""
+    from .proc import no_window
+
+    if not _has_desktop_integration():
+        return
+    which_hv = shutil.which("hakuview")
+    cmd = [which_hv, "--install-desktop"] if which_hv else [sys.executable, "-m", "hakuview.cli", "--install-desktop"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20, **no_window())
+        out = (res.stdout or "").strip()
+        if out:
+            print(out)
+    except Exception:
+        pass
+
+
 def run_self_update() -> int:
     """Update HakuView using uv tool, pipx, or pip."""
     from .proc import no_window
@@ -524,16 +564,19 @@ def run_self_update() -> int:
         if combined:
             print(combined)
         if res.returncode == 0:
+            _refresh_desktop_integration_after_update()
             return 0
         after_ver = _read_disk_version()
         if (after_ver and before_ver and is_newer(after_ver, before_ver)) or _uv_output_shows_updated(combined):
             print("HakuView updated successfully.")
+            _refresh_desktop_integration_after_update()
             return 0
 
     if shutil.which("pipx"):
         print("Upgrading hakuview via `pipx`...")
         res = subprocess.run(["pipx", "upgrade", "hakuview"], check=False, **no_window())
         if res.returncode == 0:
+            _refresh_desktop_integration_after_update()
             return 0
 
     target = str(pkg_root) if is_local_checkout else "git+https://github.com/hakanu/hakuview.git"
@@ -549,9 +592,11 @@ def run_self_update() -> int:
     if combined:
         print(combined)
     if res.returncode == 0:
+        _refresh_desktop_integration_after_update()
         return 0
     after_ver = _read_disk_version()
     if after_ver and before_ver and is_newer(after_ver, before_ver):
         print("HakuView updated successfully.")
+        _refresh_desktop_integration_after_update()
         return 0
     return res.returncode

@@ -3581,6 +3581,29 @@ def test_bookmarks_chapters_pip_always_on_top_and_fs_autohide(tmp_path: Path, qt
     win.close()
 
 
+def test_self_update_refreshes_desktop_integration_when_installed(monkeypatch) -> None:
+    import types
+    from hakuview import installer
+
+    calls = []
+    monkeypatch.setattr(installer, "_has_desktop_integration", lambda: True)
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/hakuview" if name == "hakuview" else None)
+    monkeypatch.setattr(
+        installer.subprocess,
+        "run",
+        lambda cmd, **kw: (calls.append(cmd), types.SimpleNamespace(returncode=0, stdout="Refreshed"))[1],
+    )
+    installer._refresh_desktop_integration_after_update()
+    assert calls == [["/usr/bin/hakuview", "--install-desktop"]]
+
+    # When desktop integration was never installed, updating does not touch it
+    calls.clear()
+    monkeypatch.setattr(installer, "_has_desktop_integration", lambda: False)
+    installer._refresh_desktop_integration_after_update()
+    assert calls == []
+
+
+
 
 
 
