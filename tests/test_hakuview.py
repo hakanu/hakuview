@@ -1626,6 +1626,14 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
     gui.write_bytes(b"")
     monkeypatch.setattr(installer.shutil, "which", lambda name: str(gui) if name == "hakuview-gui" else None)
     monkeypatch.setattr(installer, "_refresh_windows_shell", lambda: None)
+    shortcuts = []
+    monkeypatch.setattr(
+        installer,
+        "_create_windows_start_menu_shortcut",
+        lambda cmd, icon_p: (shortcuts.append((cmd, icon_p)), True)[1],
+    )
+    lnk_fake = tmp_path / "StartMenu" / "HakuView.lnk"
+    monkeypatch.setattr(installer, "_windows_start_menu_shortcut_path", lambda: lnk_fake)
 
     # Pre-seed legacy "*" context menu and stale NoOpenWith to verify cleanup
     keys[r"Software\Classes\*\shell\HakuView"] = {"": "Open with HakuView"}
@@ -1653,8 +1661,17 @@ def test_windows_open_with_registers_hakuview_icon(monkeypatch, tmp_path: Path) 
     assert keys[r"Software\HakuView\Capabilities\FileAssociations"][".mp4"] == "HakuView.Video"
     assert ".txt" not in keys[r"Software\HakuView\Capabilities\FileAssociations"]
     assert keys[r"Software\RegisteredApplications"]["HakuView"] == r"Software\HakuView\Capabilities"
+    assert len(shortcuts) == 1
+    assert installer._split_windows_command(shortcuts[0][0]) == (str(gui.resolve()), "")
+    assert installer._split_windows_command('"C:\\Python\\pythonw.exe" -m hakuview.cli') == (
+        "C:\\Python\\pythonw.exe",
+        "-m hakuview.cli",
+    )
+    lnk_fake.parent.mkdir(parents=True, exist_ok=True)
+    lnk_fake.write_bytes(b"lnk")
 
     installer._uninstall_windows_integration()
+    assert not lnk_fake.exists()
     left = [p for p in keys if "HakuView" in p or "hakuview" in p]
     assert not left, "\n".join(left)
     assert "HakuView" not in keys.get(r"Software\RegisteredApplications", {})

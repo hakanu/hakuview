@@ -442,6 +442,59 @@ def _embed_icon_in_windows_exe(exe_path: Path, ico_path: Path) -> bool:
             pass
 
 
+def _windows_start_menu_shortcut_path() -> Path:
+    appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "HakuView.lnk"
+
+
+def _split_windows_command(exec_cmd: str) -> tuple[str, str]:
+    """Split a quoted Windows command like '\"C:\\...\\pythonw.exe\" -m hakuview.cli' into (target, args)."""
+    cmd = exec_cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        if end > 0:
+            return cmd[1:end], cmd[end + 1 :].strip()
+    parts = cmd.split(None, 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
+
+
+def _create_windows_start_menu_shortcut(exec_cmd: str, ico_path: Path) -> bool:
+    """Create %APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\HakuView.lnk so HakuView appears in Start Menu."""
+    if not sys.platform.startswith("win"):
+        return False
+    target, args = _split_windows_command(exec_cmd)
+    if not target:
+        return False
+    lnk_path = _windows_start_menu_shortcut_path()
+    try:
+        lnk_path.parent.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["HV_LNK"] = str(lnk_path)
+        env["HV_TARGET"] = target
+        env["HV_ARGS"] = args
+        env["HV_ICON"] = f"{ico_path},0"
+        ps_script = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$s = $ws.CreateShortcut($env:HV_LNK); "
+            "$s.TargetPath = $env:HV_TARGET; "
+            "$s.Arguments = $env:HV_ARGS; "
+            "$s.IconLocation = $env:HV_ICON; "
+            "$s.Description = 'HakuView - Fast image, video, and audio viewer'; "
+            "$s.Save()"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0 and lnk_path.exists()
+    except Exception:
+        return False
+
+
 def _refresh_windows_shell() -> None:
     """Tell Explorer associations changed and rebuild its icon cache, so the new icon
     appears in "Open with" without logging out."""
@@ -574,14 +627,24 @@ def _install_windows_integration() -> str:
             except OSError:
                 pass
 
+    # 6. Create Start Menu shortcut so HakuView appears in Start Menu search & All Apps.
+    _create_windows_start_menu_shortcut(exec_cmd, ico_path)
+
     _refresh_windows_shell()
-    return f"Registered HakuView in Explorer's 'Open with' list with its icon ({ico_path}), command: {exec_cmd}"
+    return f"Registered HakuView in Start Menu and Explorer's 'Open with' list with its icon ({ico_path}), command: {exec_cmd}"
 
 
 def _uninstall_windows_integration() -> str:
     import winreg  # type: ignore[import-not-found]
 
     removed = [key for key in (*_WIN_CONTEXT_MENU_KEYS, *_WIN_LEGACY_CONTEXT_MENU_KEYS) if _reg_delete_tree(key)]
+    lnk_path = _windows_start_menu_shortcut_path()
+    if lnk_path.exists():
+        try:
+            lnk_path.unlink()
+            removed.append(str(lnk_path))
+        except OSError:
+            pass
     if _reg_delete_tree(r"Software\HakuView"):
         removed.append(r"Software\HakuView")
     try:
